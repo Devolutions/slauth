@@ -351,6 +351,20 @@ impl WebauthnAuthenticator {
         })
     }
 
+    // A platform passkey provider such as the Windows plugin API only receives the client data hash, never the client data.
+    // Returns the authenticator data and its signature over authenticator data || client data hash.
+    pub fn generate_assertion_from_hash(
+        rp_id: &str,
+        attestation_flags: u8,
+        client_data_hash: &[u8],
+        private_key: String,
+    ) -> Result<(Vec<u8>, Vec<u8>), WebauthnCredentialRequestError> {
+        let auth_data_bytes = Self::generate_authenticator_data(rp_id, attestation_flags, None)?.to_vec()?;
+        let signature = Self::generate_signature(auth_data_bytes.as_slice(), client_data_hash, private_key)?;
+
+        Ok((auth_data_bytes, signature))
+    }
+
     pub fn generate_authenticator_data(
         rp_id: &str,
         attestation_flags: u8,
@@ -581,13 +595,39 @@ fn test_credential_generation() {
                     req_option.clone(),
                     Some("http://localhost".to_owned()),
                     Some(user_uuid.into_bytes().to_vec()),
-                    cred.private_key_response,
+                    cred.private_key_response.clone(),
                 )
                 .unwrap();
 
+                let public_key = verif_res.unwrap().public_key;
+
+                // Signing from the client data hash alone must produce an assertion the server accepts the same way.
+                let mut hash_credential = req_credential.clone();
+                let hash_response = hash_credential.response.as_mut().unwrap();
+                let client_data_hash = Sha256::digest(hash_response.client_data_json.as_slice());
+                let (auth_data, signature) = WebauthnAuthenticator::generate_assertion_from_hash(
+                    "localhost",
+                    AttestationFlags::UserVerified as u8 + AttestationFlags::UserPresent as u8,
+                    &client_data_hash[..],
+                    cred.private_key_response,
+                )
+                .unwrap();
+                assert_eq!(Some(&auth_data), hash_response.authenticator_data.as_ref());
+                hash_response.signature = Some(signature);
+
+                let mut hash_verifier = CredentialRequestVerifier::new(
+                    hash_credential.into(),
+                    public_key.clone(),
+                    req_option.clone(),
+                    "http://localhost",
+                    user_uuid.as_bytes().as_slice(),
+                    0,
+                );
+                assert!(hash_verifier.verify().is_ok());
+
                 let mut req_verifier = CredentialRequestVerifier::new(
                     req_credential.into(),
-                    verif_res.unwrap().public_key,
+                    public_key,
                     req_option,
                     "http://localhost",
                     user_uuid.as_bytes().as_slice(),

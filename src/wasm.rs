@@ -135,4 +135,44 @@ impl PasskeyAuthenticator {
         .map_err(|e| format!("{e:?}"))?;
         serde_wasm_bindgen::to_value(&cred).map_err(|e| format!("{e:?}"))
     }
+
+    // For platform passkey providers (the Windows plugin API) that only receive the client data hash.
+    #[wasm_bindgen(js_name = "generateAssertionFromHash")]
+    pub fn generate_assertion_from_hash(
+        &self,
+        rp_id: String,
+        attestation_flags: u8,
+        client_data_hash: Vec<u8>,
+        private_key: String,
+    ) -> Result<HashAssertion, String> {
+        let (authenticator_data, signature) =
+            WebauthnAuthenticator::generate_assertion_from_hash(rp_id.as_str(), attestation_flags, client_data_hash.as_slice(), private_key)
+                .map_err(|e| format!("{e:?}"))?;
+
+        Ok(HashAssertion {
+            authenticator_data,
+            signature,
+        })
+    }
+}
+
+#[cfg(feature = "webauthn")]
+#[wasm_bindgen]
+pub struct HashAssertion {
+    authenticator_data: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+#[cfg(feature = "webauthn")]
+#[wasm_bindgen]
+impl HashAssertion {
+    #[wasm_bindgen(getter, js_name = "authenticatorData")]
+    pub fn authenticator_data(&self) -> Vec<u8> {
+        self.authenticator_data.clone()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn signature(&self) -> Vec<u8> {
+        self.signature.clone()
+    }
 }
