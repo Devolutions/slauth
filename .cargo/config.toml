@@ -13,3 +13,10 @@ linker = "i686-linux-android21-clang"
 [target.x86_64-linux-android]
 ar = "x86_64-linux-android-ar"
 linker = "x86_64-linux-android21-clang"
+
+# Link the C runtime statically so slauth.dll loads on machines without the Visual C++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
