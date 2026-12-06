@@ -8,7 +8,10 @@ use rsa::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use x509_parser::certificate::X509Certificate;
+use x509_parser::{
+    asn1_rs::{Any, Class, FromDer, Tag},
+    certificate::X509Certificate,
+};
 
 use crate::{
     base64::*,
@@ -21,7 +24,7 @@ use crate::{
                 WEBAUTH_PUBLIC_KEY_TYPE_RSA,
             },
             raw_message::{
-                AttestationObject, AttestationStatement, AuthenticatorData, Coordinates, CoseAlgorithmIdentifier, CoseKeyInfo,
+                AndroidKey, AttestationObject, AttestationStatement, AuthenticatorData, Coordinates, CoseAlgorithmIdentifier, CoseKeyInfo,
                 CredentialPublicKey, Message,
             },
             tpm::TpmAlgId,
@@ -331,21 +334,13 @@ impl CredentialCreationVerifier {
             }
 
             Some(AttestationStatement::AndroidKey(android_key)) => {
-                if let Some(serde_cbor::Value::Array(mut cert_arr)) = android_key.x5c {
-                    match cert_arr.pop() {
-                        Some(serde_cbor::Value::Bytes(cert)) => {
-                            let mut msg = attestation.raw_auth_data.clone();
-                            msg.append(&mut client_data_hash);
-
-                            verify_attestation_signature(&cert, android_key.alg.into(), msg.as_slice(), android_key.sig.as_slice())?;
-                            self.cert = Some(cert);
-                        }
-
-                        _ => {
-                            return Err(Error::CredentialError(CredentialError::CertificateMissing));
-                        }
-                    }
-                }
+                let cert = verify_android_key_attestation(
+                    &android_key,
+                    &attestation.raw_auth_data,
+                    &client_data_hash,
+                    &attested_credential_data.credential_public_key,
+                )?;
+                self.cert = Some(cert);
             }
 
             Some(AttestationStatement::TPM(tpm)) => {
@@ -566,6 +561,234 @@ fn rsa_public_key_from_spki(spki_der: &[u8]) -> Result<rsa::RsaPublicKey, String
         .ok_or_else(|| "RSA public key BIT STRING is not byte aligned".to_owned())?;
     let key = rsa::pkcs1::RsaPublicKey::from_der(key_bytes).map_err(|e| format!("Invalid RSA public key: {e}"))?;
     rsa_public_key(key.modulus.as_bytes(), key.public_exponent.as_bytes())
+}
+
+/// OID of the Android key attestation certificate extension, whose value is a `KeyDescription`.
+const ANDROID_KEY_ATTESTATION_OID: &str = "1.3.6.1.4.1.11129.2.1.17";
+/// `AuthorizationList` tags (<https://source.android.com/docs/security/features/keystore/attestation#schema>).
+const KM_TAG_PURPOSE: u32 = 1;
+const KM_TAG_ALL_APPLICATIONS: u32 = 600;
+const KM_TAG_ORIGIN: u32 = 702;
+const KM_ORIGIN_GENERATED: i64 = 0;
+const KM_PURPOSE_SIGN: i64 = 2;
+
+/// Verifies an `android-key` attestation statement following the verification procedure of
+/// WebAuthn Level 3 §8.4 (<https://www.w3.org/TR/webauthn-3/#sctn-android-key-attestation>), in its order,
+/// and returns the attestation certificate (`x5c[0]`).
+///
+/// Validating the rest of `x5c` up to a trusted Android attestation root is left to the caller.
+fn verify_android_key_attestation(
+    android_key: &AndroidKey,
+    auth_data: &[u8],
+    client_data_hash: &[u8],
+    credential_public_key: &CredentialPublicKey,
+) -> Result<Vec<u8>, Error> {
+    let cert_der = match &android_key.x5c {
+        Some(serde_cbor::Value::Array(certs)) => match certs.first() {
+            Some(serde_cbor::Value::Bytes(cert)) => cert,
+            _ => return Err(Error::CredentialError(CredentialError::CertificateMissing)),
+        },
+        _ => return Err(Error::CredentialError(CredentialError::CertificateMissing)),
+    };
+
+    // `sig` is a valid signature over authenticatorData || clientDataHash with the public key of the
+    // first certificate in x5c and the algorithm in `alg`.
+    let msg = [auth_data, client_data_hash].concat();
+    verify_attestation_signature(cert_der, android_key.alg.into(), &msg, &android_key.sig)?;
+
+    // The public key in the first certificate in x5c matches the credentialPublicKey.
+    let cert = crate::x509::parse_certificate(cert_der).map_err(Error::CertificateError)?;
+    verify_certificate_public_key(cert.public_key().raw, credential_public_key)?;
+
+    // The attestationChallenge field of the attestation certificate extension is clientDataHash.
+    let key_description = android_key_description(&cert)?;
+    if key_description.attestation_challenge != client_data_hash {
+        return Err(Error::CredentialError(CredentialError::AndroidKeyChallenge));
+    }
+
+    // allApplications is absent from both authorization lists: the credential must be scoped to the RP ID.
+    let (software, tee) = (&key_description.software_enforced, &key_description.tee_enforced);
+    if software.all_applications || tee.all_applications {
+        return Err(Error::CredentialError(CredentialError::AndroidKeyAllApplications));
+    }
+
+    // origin and purpose: the spec allows the union of teeEnforced and softwareEnforced unless the RP only
+    // accepts TEE-backed keys. Each field is read from teeEnforced when it is there, and from softwareEnforced
+    // otherwise, so softwareEnforced can never override what the TEE enforces.
+    if tee.origin.or(software.origin) != Some(KM_ORIGIN_GENERATED) {
+        return Err(Error::CredentialError(CredentialError::AndroidKeyOrigin));
+    }
+    let purposes = tee.purpose.as_ref().or(software.purpose.as_ref());
+    if !purposes.is_some_and(|purposes| purposes.contains(&KM_PURPOSE_SIGN)) {
+        return Err(Error::CredentialError(CredentialError::AndroidKeyPurpose));
+    }
+
+    Ok(cert_der.clone())
+}
+
+/// Checks that a certificate SubjectPublicKeyInfo holds the credential public key: the same curve and
+/// point for EC2 (named curve, uncompressed point), the same modulus and exponent for RSA.
+fn verify_certificate_public_key(spki_der: &[u8], credential_public_key: &CredentialPublicKey) -> Result<(), Error> {
+    use p256::elliptic_curve::sec1::ToEncodedPoint;
+
+    let mismatch = || Error::CredentialError(CredentialError::CertificatePublicKeyMismatch);
+    let matches = match &credential_public_key.key_info {
+        CoseKeyInfo::EC2(ec2) => {
+            let spki = SubjectPublicKeyInfoRef::from_der(spki_der)
+                .map_err(|e| Error::CertificateError(format!("Invalid SubjectPublicKeyInfo: {e}")))?;
+            let cert_point = spki.subject_public_key.as_bytes().ok_or_else(mismatch)?;
+            let credential_point = sec1_point(&ec2.coords)?;
+            // `from_public_key_der` requires id-ecPublicKey with the named curve; comparing the raw SPKI
+            // point with the uncompressed credential point then also requires an uncompressed point.
+            let credential_point = match ec2.curve {
+                ECDSA_CURVE_P256 => {
+                    p256::PublicKey::from_public_key_der(spki_der).map_err(|_| mismatch())?;
+                    p256::PublicKey::from_sec1_bytes(&credential_point)
+                        .map_err(|_| mismatch())?
+                        .to_encoded_point(false)
+                        .as_bytes()
+                        .to_vec()
+                }
+                ECDSA_CURVE_P384 => {
+                    p384::PublicKey::from_public_key_der(spki_der).map_err(|_| mismatch())?;
+                    p384::PublicKey::from_sec1_bytes(&credential_point)
+                        .map_err(|_| mismatch())?
+                        .to_encoded_point(false)
+                        .as_bytes()
+                        .to_vec()
+                }
+                _ => return Err(mismatch()),
+            };
+            cert_point == credential_point.as_slice()
+        }
+
+        CoseKeyInfo::RSA(rsa_key) => {
+            let cert_key = rsa_public_key_from_spki(spki_der).map_err(|_| mismatch())?;
+            *cert_key.n() == BigUint::from_bytes_be(&rsa_key.n) && *cert_key.e() == BigUint::from_bytes_be(&rsa_key.e)
+        }
+
+        CoseKeyInfo::OKP(_) => false,
+    };
+
+    if matches {
+        Ok(())
+    } else {
+        Err(mismatch())
+    }
+}
+
+/// The parts of an Android `KeyDescription` that WebAuthn verifies.
+struct KeyDescription<'a> {
+    attestation_challenge: &'a [u8],
+    software_enforced: AuthorizationList,
+    tee_enforced: AuthorizationList,
+}
+
+/// The `AuthorizationList` fields that WebAuthn verifies; other fields are skipped.
+#[derive(Default)]
+struct AuthorizationList {
+    purpose: Option<Vec<i64>>,
+    all_applications: bool,
+    origin: Option<i64>,
+}
+
+/// Parses the Android key attestation extension of a certificate, which must be present exactly once.
+fn android_key_description<'a>(cert: &'a X509Certificate<'a>) -> Result<KeyDescription<'a>, Error> {
+    let invalid = |reason: String| Error::CredentialError(CredentialError::AndroidKeyExtension(reason));
+    let mut extensions = cert
+        .extensions()
+        .iter()
+        .filter(|ext| ext.oid.to_id_string() == ANDROID_KEY_ATTESTATION_OID);
+    let extension = extensions.next().ok_or_else(|| invalid("the extension is missing".to_owned()))?;
+    if extensions.next().is_some() {
+        return Err(invalid("the extension is present more than once".to_owned()));
+    }
+    parse_key_description(extension.value).map_err(invalid)
+}
+
+/// Parses a DER `KeyDescription`:
+///
+/// ```text
+/// KeyDescription ::= SEQUENCE {
+///     attestationVersion, attestationSecurityLevel, keyMintVersion, keyMintSecurityLevel,
+///     attestationChallenge OCTET STRING, uniqueId OCTET STRING,
+///     softwareEnforced AuthorizationList, hardwareEnforced AuthorizationList }
+/// ```
+fn parse_key_description(der: &[u8]) -> Result<KeyDescription<'_>, String> {
+    let fields = der_elements(universal(&der_single(der)?, Tag::Sequence)?)?;
+    if fields.len() < 8 {
+        return Err(format!("KeyDescription has {} fields, expected at least 8", fields.len()));
+    }
+    Ok(KeyDescription {
+        attestation_challenge: universal(&fields[4], Tag::OctetString)?,
+        software_enforced: parse_authorization_list(&fields[6])?,
+        tee_enforced: parse_authorization_list(&fields[7])?,
+    })
+}
+
+/// Parses an `AuthorizationList`: a SEQUENCE of optional fields, each EXPLICIT [tag] tagged.
+fn parse_authorization_list(list: &Any<'_>) -> Result<AuthorizationList, String> {
+    let integer = |any: &Any<'_>| -> Result<i64, String> {
+        universal(any, Tag::Integer)?;
+        any.clone().i64().map_err(|e| format!("invalid INTEGER: {e}"))
+    };
+
+    let mut parsed = AuthorizationList::default();
+    let mut seen = Vec::new();
+    for field in der_elements(universal(list, Tag::Sequence)?)? {
+        if field.class() != Class::ContextSpecific || !field.header.is_constructed() {
+            return Err("AuthorizationList field is not EXPLICIT context-specific tagged".to_owned());
+        }
+        let tag = field.tag().0;
+        if seen.contains(&tag) {
+            return Err(format!("AuthorizationList field [{tag}] is repeated"));
+        }
+        seen.push(tag);
+
+        let value = der_single(field.data)?;
+        match tag {
+            KM_TAG_PURPOSE => {
+                let purposes = der_elements(universal(&value, Tag::Set)?)?;
+                parsed.purpose = Some(purposes.iter().map(integer).collect::<Result<_, _>>()?);
+            }
+            KM_TAG_ALL_APPLICATIONS => {
+                universal(&value, Tag::Null)?;
+                parsed.all_applications = true;
+            }
+            KM_TAG_ORIGIN => parsed.origin = Some(integer(&value)?),
+            _ => {}
+        }
+    }
+    Ok(parsed)
+}
+
+/// Parses exactly one DER element, with no trailing data.
+fn der_single(der: &[u8]) -> Result<Any<'_>, String> {
+    let (rest, any) = Any::from_der(der).map_err(|e| format!("invalid DER: {e}"))?;
+    if !rest.is_empty() {
+        return Err("trailing data after DER element".to_owned());
+    }
+    Ok(any)
+}
+
+/// Parses the concatenated DER elements of a SEQUENCE or SET content.
+fn der_elements(mut der: &[u8]) -> Result<Vec<Any<'_>>, String> {
+    let mut elements = Vec::new();
+    while !der.is_empty() {
+        let (rest, any) = Any::from_der(der).map_err(|e| format!("invalid DER: {e}"))?;
+        elements.push(any);
+        der = rest;
+    }
+    Ok(elements)
+}
+
+/// Returns the content of a universal-class element after checking its tag and encoding form.
+fn universal<'a>(any: &Any<'a>, tag: Tag) -> Result<&'a [u8], String> {
+    let constructed = matches!(tag, Tag::Sequence | Tag::Set);
+    if any.class() != Class::Universal || any.tag() != tag || any.header.is_constructed() != constructed {
+        return Err(format!("expected {tag}, found {} {}", any.class(), any.tag()));
+    }
+    Ok(any.data)
 }
 
 pub struct CredentialRequestVerifier {
@@ -993,5 +1216,315 @@ mod attestation_signature_tests {
         };
         let signature = [identity, vec![0u8; 32]].concat();
         assert!(verify_assertion_signature(&credential_pub, MSG, &signature).is_err());
+    }
+}
+
+#[cfg(test)]
+mod android_key_attestation_tests {
+    use super::*;
+    use crate::webauthn::proto::{
+        raw_message::{AttestedCredentialData, Rsa, EC2},
+        web_message::AuthenticatorAttestationResponse,
+    };
+    use rsa::{
+        pkcs8::DecodePrivateKey,
+        signature::{SignatureEncoding, Signer},
+    };
+    use serde_cbor::Value;
+    use std::collections::BTreeMap;
+
+    // Fixtures generated by testdata/gen_android_key.sh: android_*.crt.der are certificates for the
+    // android_ec / android_rsa credential keys, issued by android_ca, whose KeyDescription extension
+    // varies per file. Their attestationChallenge is SHA-256(CLIENT_DATA_JSON).
+    const CLIENT_DATA_JSON: &str = r#"{"type":"webauthn.create","challenge":"YW5kcm9pZC1rZXktdGVzdA","origin":"https://example.com"}"#;
+    const CHALLENGE: &str = "YW5kcm9pZC1rZXktdGVzdA";
+    const ORIGIN: &str = "https://example.com";
+    const RP_ID: &str = "example.com";
+
+    const CA_CERT: &[u8] = include_bytes!("testdata/android_ca.crt.der");
+    const EC_KEY: &[u8] = include_bytes!("testdata/android_ec.key.der");
+    const RSA_KEY: &[u8] = include_bytes!("testdata/android_rsa.key.der");
+    /// Valid: origin and purpose in teeEnforced.
+    const EC_CERT: &[u8] = include_bytes!("testdata/android_ec.crt.der");
+    /// Valid: origin and purpose only in softwareEnforced.
+    const EC_SOFTWARE_CERT: &[u8] = include_bytes!("testdata/android_ec_software.crt.der");
+    /// Valid, for the RSA credential key.
+    const RSA_CERT: &[u8] = include_bytes!("testdata/android_rsa.crt.der");
+    const WRONG_CHALLENGE_CERT: &[u8] = include_bytes!("testdata/android_wrong_challenge.crt.der");
+    const ALL_APPS_SOFTWARE_CERT: &[u8] = include_bytes!("testdata/android_all_apps_software.crt.der");
+    const ALL_APPS_TEE_CERT: &[u8] = include_bytes!("testdata/android_all_apps_tee.crt.der");
+    /// teeEnforced origin is KM_ORIGIN_IMPORTED.
+    const ORIGIN_IMPORTED_CERT: &[u8] = include_bytes!("testdata/android_origin_imported.crt.der");
+    /// teeEnforced purpose is only KM_PURPOSE_VERIFY.
+    const PURPOSE_VERIFY_CERT: &[u8] = include_bytes!("testdata/android_purpose_verify.crt.der");
+    /// teeEnforced purpose is KM_PURPOSE_VERIFY, softwareEnforced purpose is KM_PURPOSE_SIGN.
+    const TEE_PURPOSE_WINS_CERT: &[u8] = include_bytes!("testdata/android_tee_purpose_wins.crt.der");
+    const NO_EXTENSION_CERT: &[u8] = include_bytes!("testdata/android_no_extension.crt.der");
+
+    #[derive(Clone, Copy)]
+    /// The credential key that signs the attestation.
+    enum Key {
+        Ec,
+        Rsa,
+    }
+
+    fn ec_public_key(point: p256::EncodedPoint, curve: i64, alg: CoseAlgorithmIdentifier) -> CredentialPublicKey {
+        CredentialPublicKey {
+            key_type: WEBAUTH_PUBLIC_KEY_TYPE_EC2,
+            alg: alg.into(),
+            key_info: CoseKeyInfo::EC2(EC2 {
+                curve,
+                coords: Coordinates::Uncompressed {
+                    x: point.x().unwrap().to_vec(),
+                    y: point.y().unwrap().to_vec(),
+                },
+            }),
+        }
+    }
+
+    fn credential_public_key(signer: Key) -> CredentialPublicKey {
+        match signer {
+            Key::Ec => {
+                let key = p256::ecdsa::SigningKey::from_pkcs8_der(EC_KEY).unwrap();
+                ec_public_key(
+                    key.verifying_key().to_encoded_point(false),
+                    ECDSA_CURVE_P256,
+                    CoseAlgorithmIdentifier::ES256,
+                )
+            }
+            Key::Rsa => {
+                let key = rsa::RsaPrivateKey::from_pkcs8_der(RSA_KEY).unwrap();
+                CredentialPublicKey {
+                    key_type: WEBAUTH_PUBLIC_KEY_TYPE_RSA,
+                    alg: CoseAlgorithmIdentifier::RSA.into(),
+                    key_info: CoseKeyInfo::RSA(Rsa {
+                        n: key.n().to_bytes_be(),
+                        e: key.e().to_bytes_be(),
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Runs `CredentialCreationVerifier::verify` on an android-key attestation of `credential`, signed by
+    /// `signer` and carrying `x5c`.
+    fn verify(signer: Key, credential: CredentialPublicKey, x5c: &[&[u8]]) -> Result<CredentialCreationVerifier, Error> {
+        let auth_data = AuthenticatorData {
+            rp_id_hash: Sha256::digest(RP_ID).into(),
+            flags: WEBAUTHN_USER_PRESENT_FLAG | 0x40,
+            sign_count: 0,
+            attested_credential_data: Some(AttestedCredentialData {
+                aaguid: [0; 16],
+                credential_id: vec![1; 16],
+                credential_public_key: credential,
+            }),
+            extensions: Value::Null,
+        }
+        .to_vec()?;
+        let msg = [auth_data.as_slice(), &Sha256::digest(CLIENT_DATA_JSON)[..]].concat();
+        let (alg, sig) = match signer {
+            Key::Ec => {
+                let sig: p256::ecdsa::Signature = p256::ecdsa::SigningKey::from_pkcs8_der(EC_KEY).unwrap().sign(&msg);
+                (CoseAlgorithmIdentifier::ES256, sig.to_der().as_bytes().to_vec())
+            }
+            Key::Rsa => {
+                let key = rsa::RsaPrivateKey::from_pkcs8_der(RSA_KEY).unwrap();
+                (
+                    CoseAlgorithmIdentifier::RSA,
+                    rsa::pkcs1v15::SigningKey::<Sha256>::new(key).sign(&msg).to_vec(),
+                )
+            }
+        };
+
+        let text = |s: &str| Value::Text(s.to_owned());
+        let att_stmt = BTreeMap::from([
+            (text("alg"), Value::Integer(i64::from(alg).into())),
+            (text("sig"), Value::Bytes(sig)),
+            (
+                text("x5c"),
+                Value::Array(x5c.iter().map(|cert| Value::Bytes(cert.to_vec())).collect()),
+            ),
+        ]);
+        let attestation_object = BTreeMap::from([
+            (text("fmt"), text("android-key")),
+            (text("attStmt"), Value::Map(att_stmt)),
+            (text("authData"), Value::Bytes(auth_data)),
+        ]);
+
+        let credential = PublicKeyCredential {
+            id: "android-key".to_owned(),
+            response: Some(AuthenticatorAttestationResponse {
+                attestation_object: Some(BASE64.encode(serde_cbor::to_vec(&Value::Map(attestation_object))?)),
+                client_data_json: BASE64.encode(CLIENT_DATA_JSON),
+                authenticator_data: None,
+                signature: None,
+                user_handle: None,
+            }),
+        };
+        let context = CredentialCreationBuilder::new()
+            .challenge(CHALLENGE.to_owned())
+            .user("id".to_owned(), "name".to_owned(), "Name".to_owned(), None)
+            .rp("Example".to_owned(), None, Some(RP_ID.to_owned()))
+            .build()?;
+
+        let mut verifier = CredentialCreationVerifier::new(credential, context, ORIGIN);
+        verifier.verify()?;
+        Ok(verifier)
+    }
+
+    fn verify_ec(x5c: &[&[u8]]) -> Result<CredentialCreationVerifier, Error> {
+        verify(Key::Ec, credential_public_key(Key::Ec), x5c)
+    }
+
+    fn credential_error(result: Result<CredentialCreationVerifier, Error>) -> CredentialError {
+        match result {
+            Err(Error::CredentialError(e)) => e,
+            Err(e) => panic!("expected a credential error, got {e:?}"),
+            Ok(_) => panic!("expected a credential error, verification passed"),
+        }
+    }
+
+    #[test]
+    fn accepts_valid_attestation() {
+        let verifier = verify_ec(&[EC_CERT]).unwrap();
+        assert_eq!(verifier.cert.as_deref(), Some(EC_CERT));
+        verify(Key::Rsa, credential_public_key(Key::Rsa), &[RSA_CERT]).unwrap();
+    }
+
+    #[test]
+    fn accepts_origin_and_purpose_from_software_enforced() {
+        verify_ec(&[EC_SOFTWARE_CERT]).unwrap();
+    }
+
+    #[test]
+    fn uses_the_first_certificate_of_x5c() {
+        let verifier = verify_ec(&[EC_CERT, CA_CERT]).unwrap();
+        assert_eq!(verifier.cert.as_deref(), Some(EC_CERT));
+        // The CA key did not sign the attestation.
+        assert!(matches!(
+            credential_error(verify_ec(&[CA_CERT, EC_CERT])),
+            CredentialError::AttestationSignature
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_certificate() {
+        assert!(matches!(credential_error(verify_ec(&[])), CredentialError::CertificateMissing));
+    }
+
+    #[test]
+    fn rejects_certificate_key_that_is_not_the_credential_key() {
+        let other_p256 = p256::ecdsa::SigningKey::from_pkcs8_der(include_bytes!("testdata/p256.key.der")).unwrap();
+        let other_p384 = p384::ecdsa::SigningKey::from_pkcs8_der(include_bytes!("testdata/p384.key.der")).unwrap();
+        let p384_point = other_p384.verifying_key().to_encoded_point(false);
+        let p384_credential = CredentialPublicKey {
+            key_type: WEBAUTH_PUBLIC_KEY_TYPE_EC2,
+            alg: CoseAlgorithmIdentifier::ES384.into(),
+            key_info: CoseKeyInfo::EC2(EC2 {
+                curve: ECDSA_CURVE_P384,
+                coords: Coordinates::Uncompressed {
+                    x: p384_point.x().unwrap().to_vec(),
+                    y: p384_point.y().unwrap().to_vec(),
+                },
+            }),
+        };
+
+        for credential in [
+            // Another P-256 key.
+            ec_public_key(
+                other_p256.verifying_key().to_encoded_point(false),
+                ECDSA_CURVE_P256,
+                CoseAlgorithmIdentifier::ES256,
+            ),
+            // Another curve.
+            p384_credential,
+            // Another key type.
+            credential_public_key(Key::Rsa),
+        ] {
+            assert!(matches!(
+                credential_error(verify(Key::Ec, credential, &[EC_CERT])),
+                CredentialError::CertificatePublicKeyMismatch
+            ));
+        }
+
+        // An RSA certificate for an EC credential key.
+        assert!(matches!(
+            credential_error(verify(Key::Rsa, credential_public_key(Key::Ec), &[RSA_CERT])),
+            CredentialError::CertificatePublicKeyMismatch
+        ));
+    }
+
+    #[test]
+    fn rejects_wrong_challenge() {
+        assert!(matches!(
+            credential_error(verify_ec(&[WRONG_CHALLENGE_CERT])),
+            CredentialError::AndroidKeyChallenge
+        ));
+    }
+
+    #[test]
+    fn rejects_all_applications() {
+        for cert in [ALL_APPS_SOFTWARE_CERT, ALL_APPS_TEE_CERT] {
+            assert!(matches!(
+                credential_error(verify_ec(&[cert])),
+                CredentialError::AndroidKeyAllApplications
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_origin_other_than_generated() {
+        assert!(matches!(
+            credential_error(verify_ec(&[ORIGIN_IMPORTED_CERT])),
+            CredentialError::AndroidKeyOrigin
+        ));
+    }
+
+    #[test]
+    fn rejects_purpose_without_sign() {
+        assert!(matches!(
+            credential_error(verify_ec(&[PURPOSE_VERIFY_CERT])),
+            CredentialError::AndroidKeyPurpose
+        ));
+        // softwareEnforced does not override teeEnforced.
+        assert!(matches!(
+            credential_error(verify_ec(&[TEE_PURPOSE_WINS_CERT])),
+            CredentialError::AndroidKeyPurpose
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_extension() {
+        assert!(matches!(
+            credential_error(verify_ec(&[NO_EXTENSION_CERT])),
+            CredentialError::AndroidKeyExtension(_)
+        ));
+    }
+
+    #[test]
+    fn authorization_list_parsing_is_strict() {
+        let parse = |content: &[u8]| {
+            let list = [&[0x30, content.len() as u8][..], content].concat();
+            parse_authorization_list(&der_single(&list).unwrap()).map(|list| (list.purpose, list.all_applications, list.origin))
+        };
+        // [1] { SET { 2 } }, [600] NULL, [702] 0, with an unknown [2] field skipped.
+        let purpose = [0xa1, 0x05, 0x31, 0x03, 0x02, 0x01, 0x02];
+        let algorithm = [0xa2, 0x03, 0x02, 0x01, 0x03];
+        let all_applications = [0xbf, 0x84, 0x58, 0x02, 0x05, 0x00];
+        let origin = [0xbf, 0x85, 0x3e, 0x03, 0x02, 0x01, 0x00];
+        assert_eq!(
+            parse(&[&purpose[..], &algorithm, &all_applications, &origin].concat()).unwrap(),
+            (Some(vec![2]), true, Some(0))
+        );
+        assert_eq!(parse(&[]).unwrap(), (None, false, None));
+
+        // A repeated field.
+        assert!(parse(&[&origin[..], &origin].concat()).is_err());
+        // IMPLICIT instead of EXPLICIT tagging.
+        assert!(parse(&[0x9f, 0x85, 0x3e, 0x01, 0x00]).is_err());
+        // purpose is not a SET.
+        assert!(parse(&[0xa1, 0x03, 0x02, 0x01, 0x02]).is_err());
+        // Trailing data inside an EXPLICIT field.
+        assert!(parse(&[0xbf, 0x85, 0x3e, 0x05, 0x02, 0x01, 0x00, 0x05, 0x00]).is_err());
     }
 }

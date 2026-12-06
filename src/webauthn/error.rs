@@ -22,6 +22,18 @@ pub enum CredentialError {
     AttestationMissing,
     AttestationNotSupported,
     AttestationSignature,
+    /// The attestation certificate's public key is not the credential public key.
+    CertificatePublicKeyMismatch,
+    /// The Android key attestation extension is missing, duplicated or malformed.
+    AndroidKeyExtension(String),
+    /// The Android key attestation challenge is not `clientDataHash`.
+    AndroidKeyChallenge,
+    /// The Android key is usable by all applications instead of being scoped to the RP ID.
+    AndroidKeyAllApplications,
+    /// The Android key was not generated in the keystore (`origin` is not `KM_ORIGIN_GENERATED`).
+    AndroidKeyOrigin,
+    /// The Android key purposes do not include `KM_PURPOSE_SIGN`.
+    AndroidKeyPurpose,
     Other(String),
 }
 
@@ -100,6 +112,15 @@ impl Display for CredentialError {
             AttestationMissing => write!(f, "Missing attested credential data"),
             AttestationNotSupported => write!(f, "Attestation format is not supported"),
             AttestationSignature => write!(f, "Attestation signature is invalid"),
+            CertificatePublicKeyMismatch => write!(f, "Attestation certificate public key does not match the credential public key"),
+            AndroidKeyExtension(s) => write!(f, "Invalid Android key attestation extension: {}", s),
+            AndroidKeyChallenge => write!(f, "Android key attestation challenge does not match the client data hash"),
+            AndroidKeyAllApplications => write!(f, "Android key is not scoped to the RP ID (allApplications is present)"),
+            AndroidKeyOrigin => write!(
+                f,
+                "Android key was not generated in the keystore (origin is not KM_ORIGIN_GENERATED)"
+            ),
+            AndroidKeyPurpose => write!(f, "Android key purpose does not include KM_PURPOSE_SIGN"),
             Other(s) => write!(f, "{}", s),
         }
     }
