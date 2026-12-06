@@ -85,15 +85,9 @@ each OS job runs `./build.ps1 -Targets <its targets> -NoPack`, and one job copie
 `runtimes/` folder together and runs `./build.ps1 -PackOnly`. The published package carries `win-x64`,
 `win-arm64`, `osx-x64`, `osx-arm64` (Developer ID signed), `linux-x64` and `linux-arm64`.
 
-### Prerequisite for cross-compiling
-
-`ring` needs a C compiler for some targets. Building `aarch64-pc-windows-msvc` requires LLVM/clang on
-`PATH`; without it the build fails with `failed to find tool "clang"`. GitHub's Windows runners already
-ship LLVM. The host-architecture build (`x86_64-pc-windows-msvc`) does not need it.
-
 ## Tests
 
-The tests exercise the real C ABI rather than a mock — they create credentials for ES256, EdDSA and
-RS256, sign assertions, verify the rpIdHash, round-trip a key through PKCS#8 and confirm it still signs,
+The tests exercise the real C ABI rather than a mock — they create credentials for ES256, ES384,
+EdDSA and RS256, sign assertions, verify the rpIdHash, round-trip a key through PKCS#8 and confirm it still signs,
 and loop the create/free cycle so a bad free surfaces as a crash. They need the host cdylib in
 `target/release`, which `build.ps1` produces.

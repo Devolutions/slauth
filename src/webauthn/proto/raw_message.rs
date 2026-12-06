@@ -4,9 +4,10 @@ use crate::{
         error::Error,
         proto::{
             constants::{
-                ECDSA_Y_PREFIX_NEGATIVE, ECDSA_Y_PREFIX_POSITIVE, ECDSA_Y_PREFIX_UNCOMPRESSED, WEBAUTHN_FORMAT_ANDROID_KEY,
-                WEBAUTHN_FORMAT_ANDROID_SAFETYNET, WEBAUTHN_FORMAT_FIDO_U2F, WEBAUTHN_FORMAT_NONE, WEBAUTHN_FORMAT_PACKED,
-                WEBAUTHN_FORMAT_TPM, WEBAUTH_PUBLIC_KEY_TYPE_EC2, WEBAUTH_PUBLIC_KEY_TYPE_OKP, WEBAUTH_PUBLIC_KEY_TYPE_RSA,
+                ECDSA_CURVE_P256, ECDSA_CURVE_P384, ECDSA_Y_PREFIX_NEGATIVE, ECDSA_Y_PREFIX_POSITIVE, ECDSA_Y_PREFIX_UNCOMPRESSED,
+                WEBAUTHN_FORMAT_ANDROID_KEY, WEBAUTHN_FORMAT_ANDROID_SAFETYNET, WEBAUTHN_FORMAT_FIDO_U2F, WEBAUTHN_FORMAT_NONE,
+                WEBAUTHN_FORMAT_PACKED, WEBAUTHN_FORMAT_TPM, WEBAUTH_PUBLIC_KEY_TYPE_EC2, WEBAUTH_PUBLIC_KEY_TYPE_OKP,
+                WEBAUTH_PUBLIC_KEY_TYPE_RSA,
             },
             tpm::TPM,
         },
@@ -277,7 +278,7 @@ impl CredentialPublicKey {
             .ok_or_else(|| Error::Other("algorithm missing".to_string()))?;
 
         match (key_type, CoseAlgorithmIdentifier::from(alg)) {
-            (WEBAUTH_PUBLIC_KEY_TYPE_EC2, CoseAlgorithmIdentifier::ES256) => {
+            (WEBAUTH_PUBLIC_KEY_TYPE_EC2, cose_alg @ (CoseAlgorithmIdentifier::ES256 | CoseAlgorithmIdentifier::ES384)) => {
                 let curve = map
                     .get(&Value::Integer(-1))
                     .map(|val| match val {
@@ -286,40 +287,14 @@ impl CredentialPublicKey {
                     })
                     .ok_or_else(|| Error::Other("curve missing".to_string()))?;
 
-                let x = map
-                    .get(&Value::Integer(-2))
-                    .and_then(|val| match val {
-                        Value::Bytes(i) => {
-                            if i.len() < 32 {
-                                return None;
-                            }
-                            let mut array = [0u8; 32];
-                            array.copy_from_slice(&i[0..32]);
-                            Some(array)
-                        }
-                        _ => None,
-                    })
-                    .ok_or_else(|| Error::Other("x coordinate missing".to_string()))?;
+                // Each ECDSA algorithm is bound to a single curve (RFC 9053 §2.1).
+                let coordinate_len = match (cose_alg, curve) {
+                    (CoseAlgorithmIdentifier::ES256, ECDSA_CURVE_P256) => 32,
+                    (CoseAlgorithmIdentifier::ES384, ECDSA_CURVE_P384) => 48,
+                    _ => return Err(Error::Other("Curve does not match the ECDSA algorithm".to_owned())),
+                };
 
-                let coords = map
-                    .get(&Value::Integer(-3))
-                    .and_then(|val| match val {
-                        Value::Bytes(i) => {
-                            if i.len() < 32 {
-                                return None;
-                            }
-                            let mut array = [0u8; 32];
-                            array.copy_from_slice(&i[0..32]);
-                            Some(Coordinates::Uncompressed { x, y: array })
-                        }
-
-                        Value::Bool(b) => Some(Coordinates::Compressed {
-                            x,
-                            y: if *b { ECDSA_Y_PREFIX_NEGATIVE } else { ECDSA_Y_PREFIX_POSITIVE },
-                        }),
-                        _ => None,
-                    })
-                    .ok_or_else(|| Error::Other("y coordinate missing".to_string()))?;
+                let coords = parse_coordinates(map, coordinate_len)?;
 
                 Ok(CredentialPublicKey {
                     key_type,
@@ -336,40 +311,7 @@ impl CredentialPublicKey {
                     })
                     .ok_or_else(|| Error::Other("curve missing".to_string()))?;
 
-                let x = map
-                    .get(&Value::Integer(-2))
-                    .and_then(|val| match val {
-                        Value::Bytes(i) => {
-                            if i.len() < 32 {
-                                return None;
-                            }
-                            let mut array = [0u8; 32];
-                            array.copy_from_slice(&i[0..32]);
-                            Some(array)
-                        }
-                        _ => None,
-                    })
-                    .ok_or_else(|| Error::Other("x coordinate missing".to_string()))?;
-
-                let coords = map
-                    .get(&Value::Integer(-3))
-                    .and_then(|val| match val {
-                        Value::Bytes(i) => {
-                            if i.len() < 32 {
-                                return None;
-                            }
-                            let mut array = [0u8; 32];
-                            array.copy_from_slice(&i[0..32]);
-                            Some(Coordinates::Uncompressed { x, y: array })
-                        }
-
-                        Value::Bool(b) => Some(Coordinates::Compressed {
-                            x,
-                            y: if *b { ECDSA_Y_PREFIX_NEGATIVE } else { ECDSA_Y_PREFIX_POSITIVE },
-                        }),
-                        _ => None,
-                    })
-                    .ok_or_else(|| Error::Other("y coordinate missing".to_string()))?;
+                let coords = parse_coordinates(map, 32)?;
 
                 Ok(CredentialPublicKey {
                     key_type,
@@ -425,13 +367,13 @@ impl CredentialPublicKey {
                 map.insert(-1, Value::Integer(value.curve as i128));
                 match value.coords {
                     Coordinates::Compressed { x, y } => {
-                        map.insert(-2, Value::Bytes(x.to_vec()));
+                        map.insert(-2, Value::Bytes(x));
                         map.insert(-3, Value::Bool(y == ECDSA_Y_PREFIX_NEGATIVE));
                     }
 
                     Coordinates::Uncompressed { x, y } => {
-                        map.insert(-2, Value::Bytes(x.to_vec()));
-                        map.insert(-3, Value::Bytes(y.to_vec()));
+                        map.insert(-2, Value::Bytes(x));
+                        map.insert(-3, Value::Bytes(y));
                     }
 
                     Coordinates::None => {
@@ -446,13 +388,13 @@ impl CredentialPublicKey {
                 map.insert(-1, Value::Integer(value.curve as i128));
                 match value.coords {
                     Coordinates::Compressed { x, y } => {
-                        map.insert(-2, Value::Bytes(x.to_vec()));
+                        map.insert(-2, Value::Bytes(x));
                         map.insert(-3, Value::Bool(y == ECDSA_Y_PREFIX_NEGATIVE));
                     }
 
                     Coordinates::Uncompressed { x, y } => {
-                        map.insert(-2, Value::Bytes(x.to_vec()));
-                        map.insert(-3, Value::Bytes(y.to_vec()));
+                        map.insert(-2, Value::Bytes(x));
+                        map.insert(-3, Value::Bytes(y));
                     }
 
                     Coordinates::None => {
@@ -469,6 +411,24 @@ impl CredentialPublicKey {
             }
         };
         to_vec(&map).map_err(Error::CborError)
+    }
+}
+
+/// Reads the `x` (-2) and `y` (-3) parameters of an EC2/OKP COSE key, each `x`/`y` being
+/// exactly `coordinate_len` bytes long. `y` may also be the boolean sign bit of a compressed point.
+fn parse_coordinates(map: &BTreeMap<Value, Value>, coordinate_len: usize) -> Result<Coordinates, Error> {
+    let x = match map.get(&Value::Integer(-2)) {
+        Some(Value::Bytes(x)) if x.len() == coordinate_len => x.clone(),
+        _ => return Err(Error::Other("x coordinate missing or invalid".to_string())),
+    };
+
+    match map.get(&Value::Integer(-3)) {
+        Some(Value::Bytes(y)) if y.len() == coordinate_len => Ok(Coordinates::Uncompressed { x, y: y.clone() }),
+        Some(Value::Bool(b)) => Ok(Coordinates::Compressed {
+            x,
+            y: if *b { ECDSA_Y_PREFIX_NEGATIVE } else { ECDSA_Y_PREFIX_POSITIVE },
+        }),
+        _ => Err(Error::Other("y coordinate missing or invalid".to_string())),
     }
 }
 
@@ -572,8 +532,16 @@ impl Message for AttestationObject {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum Coordinates {
-    Compressed { x: [u8; 32], y: u8 },
-    Uncompressed { x: [u8; 32], y: [u8; 32] },
+    /// `x` is 32 bytes for P-256/Ed25519 and 48 bytes for P-384; `y` is the SEC1 sign prefix.
+    Compressed {
+        x: Vec<u8>,
+        y: u8,
+    },
+    /// `x` and `y` are 32 bytes each for P-256 and 48 bytes each for P-384.
+    Uncompressed {
+        x: Vec<u8>,
+        y: Vec<u8>,
+    },
     None,
 }
 
@@ -583,13 +551,13 @@ impl Coordinates {
         match self {
             Coordinates::Compressed { x, y } => {
                 key.push(*y);
-                key.append(&mut x.to_vec());
+                key.extend_from_slice(x);
             }
 
             Coordinates::Uncompressed { x, y } => {
                 key.push(ECDSA_Y_PREFIX_UNCOMPRESSED);
-                key.append(&mut x.to_vec());
-                key.append(&mut y.to_vec());
+                key.extend_from_slice(x);
+                key.extend_from_slice(y);
             }
 
             _ => {}
@@ -601,69 +569,36 @@ impl Coordinates {
 
 impl Display for Coordinates {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut key = Vec::new();
-        match self {
-            Coordinates::Compressed { x, y } => {
-                key.push(*y);
-                key.append(&mut x.to_vec());
-            }
-
-            Coordinates::Uncompressed { x, y } => {
-                key.push(ECDSA_Y_PREFIX_UNCOMPRESSED);
-                key.append(&mut x.to_vec());
-                key.append(&mut y.to_vec());
-            }
-
-            _ => {}
-        }
-
-        write!(f, "{}", BASE64_URLSAFE_NOPAD.encode(&key))
+        write!(f, "{}", BASE64_URLSAFE_NOPAD.encode(self.to_vec()))
     }
 }
 
 impl FromStr for Coordinates {
     type Err = Error;
 
+    /// Parses a base64url SEC1 point: 65/97 bytes uncompressed (P-256/P-384), 33/49 bytes compressed.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let key = BASE64_URLSAFE_NOPAD.decode(s).map_err(Error::Base64Error)?;
 
-        match key[0] {
+        let (prefix, point) = key.split_first().ok_or_else(|| Error::Other("Key prefix missing".to_string()))?;
+        match *prefix {
             ECDSA_Y_PREFIX_UNCOMPRESSED => {
-                if key.len() == 65 {
-                    let mut x = [0u8; 32];
-                    let mut y = [0u8; 32];
-
-                    x.copy_from_slice(&key[1..33]);
-                    y.copy_from_slice(&key[33..65]);
-
-                    Ok(Coordinates::Uncompressed { x, y })
-                } else {
-                    Err(Error::Other("Key is wrong length".to_string()))
-                }
-            }
-
-            ECDSA_Y_PREFIX_POSITIVE => {
-                if key.len() == 33 {
-                    let mut x = [0u8; 32];
-                    x.copy_from_slice(&key[1..32]);
-
-                    Ok(Coordinates::Compressed {
-                        x,
-                        y: ECDSA_Y_PREFIX_POSITIVE,
+                if point.len() == 64 || point.len() == 96 {
+                    let (x, y) = point.split_at(point.len() / 2);
+                    Ok(Coordinates::Uncompressed {
+                        x: x.to_vec(),
+                        y: y.to_vec(),
                     })
                 } else {
                     Err(Error::Other("Key is wrong length".to_string()))
                 }
             }
 
-            ECDSA_Y_PREFIX_NEGATIVE => {
-                if key.len() == 33 {
-                    let mut x = [0u8; 32];
-                    x.copy_from_slice(&key[1..32]);
-
+            ECDSA_Y_PREFIX_POSITIVE | ECDSA_Y_PREFIX_NEGATIVE => {
+                if point.len() == 32 || point.len() == 48 {
                     Ok(Coordinates::Compressed {
-                        x,
-                        y: ECDSA_Y_PREFIX_NEGATIVE,
+                        x: point.to_vec(),
+                        y: *prefix,
                     })
                 } else {
                     Err(Error::Other("Key is wrong length".to_string()))
@@ -684,6 +619,8 @@ pub enum CoseAlgorithmIdentifier {
     RS1 = -65535,
     #[default]
     NotSupported,
+    // Declared last so the serde variant indices of the variants above stay unchanged.
+    ES384 = -35,
 }
 
 impl From<i64> for CoseAlgorithmIdentifier {
@@ -692,6 +629,7 @@ impl From<i64> for CoseAlgorithmIdentifier {
             -65535 => CoseAlgorithmIdentifier::RS1,
             -257 => CoseAlgorithmIdentifier::RSA,
             -7 => CoseAlgorithmIdentifier::ES256,
+            -35 => CoseAlgorithmIdentifier::ES384,
             -8 => CoseAlgorithmIdentifier::Ed25519,
             _ => CoseAlgorithmIdentifier::NotSupported,
         }
@@ -704,6 +642,7 @@ impl From<i32> for CoseAlgorithmIdentifier {
             -65535 => CoseAlgorithmIdentifier::RS1,
             -257 => CoseAlgorithmIdentifier::RSA,
             -7 => CoseAlgorithmIdentifier::ES256,
+            -35 => CoseAlgorithmIdentifier::ES384,
             -8 => CoseAlgorithmIdentifier::Ed25519,
             _ => CoseAlgorithmIdentifier::NotSupported,
         }
@@ -716,6 +655,7 @@ impl From<CoseAlgorithmIdentifier> for i64 {
             CoseAlgorithmIdentifier::RS1 => -65535,
             CoseAlgorithmIdentifier::RSA => -257,
             CoseAlgorithmIdentifier::ES256 => -7,
+            CoseAlgorithmIdentifier::ES384 => -35,
             CoseAlgorithmIdentifier::Ed25519 => -8,
             _ => -65536, //Unassigned
         }
@@ -732,4 +672,48 @@ pub enum AttestationFlags {
     //Reserved for future = 32
     AttestedCredentialDataIncluded = 64,
     ExtensionDataIncluded = 128,
+}
+
+#[test]
+fn test_coordinates_string_round_trip() {
+    for len in [32usize, 48] {
+        let uncompressed = Coordinates::Uncompressed {
+            x: vec![1; len],
+            y: vec![2; len],
+        };
+        match uncompressed.to_string().parse::<Coordinates>().unwrap() {
+            Coordinates::Uncompressed { x, y } => assert_eq!((x, y), (vec![1; len], vec![2; len])),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let compressed = Coordinates::Compressed {
+            x: vec![3; len],
+            y: ECDSA_Y_PREFIX_NEGATIVE,
+        };
+        match compressed.to_string().parse::<Coordinates>().unwrap() {
+            Coordinates::Compressed { x, y } => assert_eq!((x, y), (vec![3; len], ECDSA_Y_PREFIX_NEGATIVE)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_cose_algorithm_serde_indices_are_stable() {
+    // Packed CBOR serializes enum variants by index; adding ES384 must not shift existing ones.
+    for alg in [
+        CoseAlgorithmIdentifier::Ed25519,
+        CoseAlgorithmIdentifier::ES256,
+        CoseAlgorithmIdentifier::RSA,
+        CoseAlgorithmIdentifier::RS1,
+        CoseAlgorithmIdentifier::NotSupported,
+        CoseAlgorithmIdentifier::ES384,
+    ] {
+        let packed = serde_cbor::ser::to_vec_packed(&alg).unwrap();
+        assert_eq!(serde_cbor::from_slice::<CoseAlgorithmIdentifier>(&packed).unwrap(), alg);
+    }
+    // RSA was variant index 2 before ES384 existed.
+    assert_eq!(
+        serde_cbor::from_slice::<CoseAlgorithmIdentifier>(&serde_cbor::to_vec(&2u32).unwrap()).unwrap(),
+        CoseAlgorithmIdentifier::RSA
+    );
 }

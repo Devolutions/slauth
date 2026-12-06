@@ -58,6 +58,9 @@ public enum CoseAlgorithm
     /// <summary>EdDSA over Ed25519.</summary>
     EdDsa = -8,
 
+    /// <summary>ECDSA over P-384 with SHA-384. slauth picks this whenever it is offered.</summary>
+    Es384 = -35,
+
     /// <summary>RSASSA-PKCS1-v1_5 with SHA-256.</summary>
     Rs256 = -257,
 }

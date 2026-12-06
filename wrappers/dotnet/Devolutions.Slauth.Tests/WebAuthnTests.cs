@@ -26,6 +26,7 @@ public class WebAuthnTests
 
     [Theory]
     [InlineData(CoseAlgorithm.Es256)]
+    [InlineData(CoseAlgorithm.Es384)]
     [InlineData(CoseAlgorithm.EdDsa)]
     [InlineData(CoseAlgorithm.Rs256)]
     public void Create_ProducesPrivateKeyAndAttestationObject(CoseAlgorithm algorithm)
@@ -39,6 +40,7 @@ public class WebAuthnTests
 
     [Theory]
     [InlineData(CoseAlgorithm.Es256)]
+    [InlineData(CoseAlgorithm.Es384)]
     [InlineData(CoseAlgorithm.EdDsa)]
     [InlineData(CoseAlgorithm.Rs256)]
     public void Assertion_VerifiesAgainstTheAttestedPublicKey(CoseAlgorithm algorithm)
@@ -66,6 +68,19 @@ public class WebAuthnTests
         Assert.True(
             AttestationParser.Verify(publicKey, assertion.AuthenticatorData, clientDataHash, assertion.Signature),
             $"{algorithm} assertion did not verify against the attested public key.");
+    }
+
+    [Fact]
+    public void Create_PrefersEs384WhenOffered()
+    {
+        // ES384 is listed last, yet slauth must pick it over the algorithms ahead of it.
+        using WebAuthnCreationResponse created = WebAuthnCreationResponse.Create(
+            Aaguid, NewCredentialId(), RpId, CreationFlags, CoseAlgorithm.Es256, CoseAlgorithm.EdDsa, CoseAlgorithm.Es384);
+
+        byte[] authData = AttestationParser.ReadAuthData(created.AttestationObject);
+        AttestationParser.CredentialPublicKey publicKey = AttestationParser.ReadPublicKey(authData);
+
+        Assert.Equal((int)CoseAlgorithm.Es384, publicKey.Algorithm);
     }
 
     [Fact]

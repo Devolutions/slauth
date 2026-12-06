@@ -2,8 +2,8 @@ use crate::webauthn::{
     error::{Error, TpmError},
     proto::{
         constants::{
-            ECDSA_CURVE_P256, ECDSA_CURVE_P384, ECDSA_CURVE_P521, TCG_AT_TPM_MANUFACTURER, TCG_AT_TPM_MODEL, TCG_AT_TPM_VERSION,
-            TCG_KP_AIK_CERTIFICATE, TPM_GENERATED_VALUE,
+            ECDSA_CURVE_P256, ECDSA_CURVE_P384, TCG_AT_TPM_MANUFACTURER, TCG_AT_TPM_MODEL, TCG_AT_TPM_VERSION, TCG_KP_AIK_CERTIFICATE,
+            TPM_GENERATED_VALUE,
         },
         raw_message::{Coordinates, CoseAlgorithmIdentifier, CoseKeyInfo, CredentialPublicKey},
     },
@@ -156,28 +156,31 @@ impl TPM {
                     return Err(Error::TpmError(TpmError::PublicKeyParametersMismatch(credential_pk.alg)));
                 }
             }
-            (CoseAlgorithmIdentifier::ES256, AlgParameters::ECC(params), TpmuPublicId::Ecc(ecc_points)) => {
-                if let CoseKeyInfo::EC2(ec2) = &credential_pk.key_info {
-                    if !matches!(
-                        (ec2.curve, params.curve_id),
-                        (ECDSA_CURVE_P256, TpmEccCurve::NISTP256)
-                            | (ECDSA_CURVE_P384, TpmEccCurve::NISTP384)
-                            | (ECDSA_CURVE_P521, TpmEccCurve::NISTP521)
-                    ) {
-                        return Err(Error::TpmError(TpmError::PublicKeyParametersMismatch(credential_pk.alg)));
-                    }
+            (
+                CoseAlgorithmIdentifier::ES256 | CoseAlgorithmIdentifier::ES384,
+                AlgParameters::ECC(params),
+                TpmuPublicId::Ecc(ecc_points),
+            ) => {
+                let ec2 = match &credential_pk.key_info {
+                    CoseKeyInfo::EC2(ec2) => ec2,
+                    _ => return Err(Error::TpmError(TpmError::PublicKeyParametersMismatch(credential_pk.alg))),
+                };
 
-                    match ec2.coords {
-                        Coordinates::Compressed { .. } => {
-                            return Err(Error::TpmError(TpmError::PublicKeyCoordinatesMismatch));
-                        }
-                        Coordinates::Uncompressed { x, y } => {
-                            if x.as_slice() != ecc_points.x.as_slice() || y.as_slice() != ecc_points.y.as_slice() {
-                                return Err(Error::TpmError(TpmError::PublicKeyCoordinatesMismatch));
-                            }
-                        }
-                        _ => return Err(Error::Other("Expected coordinates found nothing".to_owned())),
-                    }
+                // The COSE algorithm, COSE curve and TPM curve must all agree.
+                let coordinate_len = match (CoseAlgorithmIdentifier::from(credential_pk.alg), ec2.curve, params.curve_id) {
+                    (CoseAlgorithmIdentifier::ES256, ECDSA_CURVE_P256, TpmEccCurve::NISTP256) => 32,
+                    (CoseAlgorithmIdentifier::ES384, ECDSA_CURVE_P384, TpmEccCurve::NISTP384) => 48,
+                    _ => return Err(Error::TpmError(TpmError::PublicKeyParametersMismatch(credential_pk.alg))),
+                };
+
+                match &ec2.coords {
+                    Coordinates::Uncompressed { x, y }
+                        if x.len() == coordinate_len
+                            && y.len() == coordinate_len
+                            && x.as_slice() == ecc_points.x.as_slice()
+                            && y.as_slice() == ecc_points.y.as_slice() => {}
+                    Coordinates::None => return Err(Error::Other("Expected coordinates found nothing".to_owned())),
+                    _ => return Err(Error::TpmError(TpmError::PublicKeyCoordinatesMismatch)),
                 }
             }
             _ => {

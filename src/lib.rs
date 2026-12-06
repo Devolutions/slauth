@@ -20,6 +20,9 @@ pub mod wasm;
 
 pub mod base64;
 
+#[cfg(any(feature = "u2f-server", feature = "webauthn-server"))]
+mod x509;
+
 #[cfg(feature = "native-bindings")]
 pub mod strings {
     use std::{

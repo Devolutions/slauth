@@ -1,4 +1,3 @@
-use ring::error::{KeyRejected, Unspecified};
 #[cfg(feature = "u2f-server")]
 use serde_json::error::Error as SJsonError;
 use std::{
@@ -15,12 +14,13 @@ pub enum Error {
     AsnFormatError(String),
     MalformedApdu,
     Version,
-    RingKeyRejected(KeyRejected),
+    /// A key could not be decoded or encoded.
+    Key(String),
     Registration(String),
     Sign(String),
     Other(String),
     #[cfg(feature = "u2f-server")]
-    EndEntityError(webpki::Error),
+    Certificate(String),
     #[cfg(feature = "u2f-server")]
     SerdeJsonError(SJsonError),
 }
@@ -37,22 +37,15 @@ impl Display for Error {
             AsnFormatError(s) => write!(f, "{}", s),
             MalformedApdu => write!(f, "Unsupported version"),
             Version => write!(f, "Unsupported version"),
-            RingKeyRejected(key_r_e) => key_r_e.fmt(f),
+            Key(s) => write!(f, "{}", s),
             Registration(s) => write!(f, "{}", s),
             Sign(s) => write!(f, "{}", s),
             Other(s) => write!(f, "{}", s),
             #[cfg(feature = "u2f-server")]
-            EndEntityError(webpki_e) => webpki_e.fmt(f),
+            Certificate(s) => write!(f, "Invalid certificate: {}", s),
             #[cfg(feature = "u2f-server")]
             SerdeJsonError(s_j_e) => s_j_e.fmt(f),
         }
-    }
-}
-
-#[cfg(feature = "u2f-server")]
-impl From<webpki::Error> for Error {
-    fn from(e: webpki::Error) -> Self {
-        Error::EndEntityError(e)
     }
 }
 
@@ -68,15 +61,9 @@ impl From<u16> for Error {
     }
 }
 
-impl From<Unspecified> for Error {
-    fn from(_: Unspecified) -> Self {
-        Error::Other("Unspecified".to_string())
-    }
-}
-
-impl From<KeyRejected> for Error {
-    fn from(e: KeyRejected) -> Self {
-        Error::RingKeyRejected(e)
+impl From<p256::pkcs8::Error> for Error {
+    fn from(e: p256::pkcs8::Error) -> Self {
+        Error::Key(e.to_string())
     }
 }
 

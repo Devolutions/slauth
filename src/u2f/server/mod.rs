@@ -1,8 +1,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ring::signature;
+use p256::{
+    ecdsa::{signature::Verifier, Signature, VerifyingKey},
+    pkcs8::DecodePublicKey,
+};
 use sha2::{Digest, Sha256};
-use webpki::{EndEntityCert, ECDSA_P256_SHA256};
 
 use crate::{
     base64::*,
@@ -167,7 +169,9 @@ impl U2fRegisterResponse {
             serde_json::from_slice(client_data_bytes.as_slice()).map_err(|e| Error::Registration(e.to_string()))?;
 
         // Validate signature
-        let attestation_cert = EndEntityCert::try_from(raw_u2f_reg.attestation_cert.as_slice())?;
+        let attestation_cert = crate::x509::parse_certificate(raw_u2f_reg.attestation_cert.as_slice()).map_err(Error::Certificate)?;
+        let attestation_key = VerifyingKey::from_public_key_der(attestation_cert.public_key().raw)
+            .map_err(|e| Error::Certificate(format!("Attestation key is not a P-256 key: {e}")))?;
 
         let mut hasher = Sha256::new();
 
@@ -188,7 +192,10 @@ impl U2fRegisterResponse {
             data
         };
 
-        attestation_cert.verify_signature(&ECDSA_P256_SHA256, &signature_data, &raw_u2f_reg.signature)?;
+        let signature = Signature::from_der(&raw_u2f_reg.signature).map_err(|_| Error::Registration("Invalid signature".to_string()))?;
+        attestation_key
+            .verify(&signature_data, &signature)
+            .map_err(|_| Error::Registration("Invalid signature".to_string()))?;
 
         Ok(Registration {
             version: U2F_V2_VERSION_STR.to_string(),
@@ -251,9 +258,11 @@ impl U2fSignResponse {
             data
         };
 
-        let public_key = signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_ASN1, public_key);
-
-        public_key.verify(signature_data.as_slice(), raw_u2f_sign.signature.as_slice())?;
+        let public_key = VerifyingKey::from_sec1_bytes(public_key).map_err(|_| Error::Sign("Invalid public key".to_string()))?;
+        let signature = Signature::from_der(&raw_u2f_sign.signature).map_err(|_| Error::Sign("Invalid signature".to_string()))?;
+        public_key
+            .verify(signature_data.as_slice(), &signature)
+            .map_err(|_| Error::Sign("Invalid signature".to_string()))?;
 
         Ok((raw_u2f_sign.user_presence & 0x01) == 0x01)
     }

@@ -149,6 +149,17 @@ internal static class AttestationParser
                     || ecdsa.VerifyData(signed, signature, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
             }
 
+            case (int)CoseAlgorithm.Es384:
+            {
+                using ECDsa ecdsa = ECDsa.Create(new ECParameters
+                {
+                    Curve = ECCurve.NamedCurves.nistP384,
+                    Q = new ECPoint { X = key.X, Y = key.Y },
+                });
+
+                return ecdsa.VerifyData(signed, signature, HashAlgorithmName.SHA384, DSASignatureFormat.Rfc3279DerSequence);
+            }
+
             case (int)CoseAlgorithm.Rs256:
             {
                 using RSA rsa = RSA.Create(new RSAParameters { Modulus = key.Modulus, Exponent = key.Exponent });
