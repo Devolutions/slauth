@@ -1,6 +1,4 @@
 use base64::DecodeError;
-#[cfg(feature = "webauthn-server")]
-use ring::error::Unspecified;
 use serde_cbor::Error as CborError;
 use serde_json::Error as JsonError;
 use std::{
@@ -8,8 +6,6 @@ use std::{
     fmt::{Debug, Display, Formatter},
     io::Error as IoError,
 };
-#[cfg(feature = "webauthn-server")]
-use webpki::Error as WebPkiError;
 
 #[derive(Debug)]
 pub enum CredentialError {
@@ -25,6 +21,7 @@ pub enum CredentialError {
     CertificateNotSupported,
     AttestationMissing,
     AttestationNotSupported,
+    AttestationSignature,
     Other(String),
 }
 
@@ -59,10 +56,7 @@ pub enum Error {
     Base64Error(DecodeError),
     CborError(CborError),
     JsonError(JsonError),
-    #[cfg(feature = "webauthn-server")]
-    WebPkiError(WebPkiError),
-    #[cfg(feature = "webauthn-server")]
-    RingError(Unspecified),
+    CertificateError(String),
     Version,
     CredentialError(CredentialError),
     TpmError(TpmError),
@@ -87,20 +81,6 @@ impl From<JsonError> for Error {
     }
 }
 
-#[cfg(feature = "webauthn-server")]
-impl From<WebPkiError> for Error {
-    fn from(e: WebPkiError) -> Self {
-        Error::WebPkiError(e)
-    }
-}
-
-#[cfg(feature = "webauthn-server")]
-impl From<Unspecified> for Error {
-    fn from(e: Unspecified) -> Self {
-        Error::RingError(e)
-    }
-}
-
 impl StdError for Error {}
 
 impl Display for CredentialError {
@@ -119,6 +99,7 @@ impl Display for CredentialError {
             CertificateNotSupported => write!(f, "Ecdaaa certificate is not supported"),
             AttestationMissing => write!(f, "Missing attested credential data"),
             AttestationNotSupported => write!(f, "Attestation format is not supported"),
+            AttestationSignature => write!(f, "Attestation signature is invalid"),
             Other(s) => write!(f, "{}", s),
         }
     }
@@ -135,10 +116,7 @@ impl Display for Error {
             Base64Error(e) => std::fmt::Display::fmt(e, f),
             CborError(cb_e) => std::fmt::Display::fmt(cb_e, f),
             JsonError(js_e) => std::fmt::Display::fmt(js_e, f),
-            #[cfg(feature = "webauthn-server")]
-            WebPkiError(wp_e) => std::fmt::Display::fmt(wp_e, f),
-            #[cfg(feature = "webauthn-server")]
-            RingError(r_e) => std::fmt::Display::fmt(r_e, f),
+            CertificateError(s) => write!(f, "Invalid certificate: {}", s),
             TpmError(tpm_e) => std::fmt::Display::fmt(tpm_e, f),
         }
     }

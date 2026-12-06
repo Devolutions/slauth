@@ -58,6 +58,9 @@ public enum CoseAlgorithm
     /// <summary>EdDSA over Ed25519.</summary>
     EdDsa = -8,
 
+    /// <summary>ECDSA over P-384 with SHA-384. slauth picks this whenever it is offered.</summary>
+    Es384 = -35,
+
     /// <summary>RSASSA-PKCS1-v1_5 with SHA-256.</summary>
     Rs256 = -257,
 }
@@ -108,7 +111,8 @@ public sealed class WebAuthnCreationResponse : IDisposable
     /// and must not include <see cref="AttestationFlags.ExtensionDataIncluded"/>.
     /// </param>
     /// <param name="algorithms">
-    /// Algorithms the relying party will accept, in preference order. slauth picks the first it supports.
+    /// Algorithms the relying party will accept, in preference order. slauth picks <see cref="CoseAlgorithm.Es384"/>
+    /// whenever it is listed, wherever it appears; otherwise it picks the first algorithm it supports.
     /// </param>
     public static WebAuthnCreationResponse Create(
         string aaguid,

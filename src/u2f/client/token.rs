@@ -1,13 +1,13 @@
 use std::{
-    io::Read,
     sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
 
-use ring::{
-    rand::{self, SystemRandom},
-    signature::{self, KeyPair},
+use p256::{
+    ecdsa::{signature::Signer, Signature, SigningKey as EcdsaSigningKey},
+    pkcs8::{DecodePrivateKey, EncodePrivateKey},
 };
+use rand_core::OsRng;
 
 use crate::u2f::{
     client::SigningKey,
@@ -30,21 +30,15 @@ pub(crate) fn gen_key_handle(app_id: &[u8], chall: &[u8]) -> String {
 pub fn register(req: RegisterRequest, attestation_cert: &[u8], attestation_key: &[u8]) -> Result<(RegisterResponse, SigningKey), Error> {
     let RegisterRequest { challenge, application } = req;
 
-    // Generate a key pair in PKCS#8 (v2) format.
-    let rng = rand::SystemRandom::new();
-    let registered_key_pkcs8_doc = signature::EcdsaKeyPair::generate_pkcs8(&signature::ECDSA_P256_SHA256_ASN1_SIGNING, &rng)?;
-
-    let registered_key_pkcs8_bytes = registered_key_pkcs8_doc.as_ref();
+    // Generate a P-256 key pair, stored as PKCS#8.
+    let registered_key = EcdsaSigningKey::random(&mut OsRng);
+    let registered_key_pkcs8 = registered_key.to_pkcs8_der()?;
+    let registered_key_pkcs8_bytes = registered_key_pkcs8.as_bytes();
 
     let key_handle = gen_key_handle(&application, &challenge);
 
-    let random = SystemRandom::new();
-    let registered_key_pair =
-        signature::EcdsaKeyPair::from_pkcs8(&signature::ECDSA_P256_SHA256_ASN1_SIGNING, registered_key_pkcs8_bytes, &random)?;
-    let registered_pub_key = registered_key_pair.public_key();
     let mut user_public_key = [0u8; U2F_EC_POINT_SIZE];
-
-    registered_pub_key.as_ref().read_exact(&mut user_public_key)?;
+    user_public_key.copy_from_slice(registered_key.verifying_key().to_encoded_point(false).as_bytes());
 
     let key_handle_length = key_handle.len() as u8;
 
@@ -56,11 +50,9 @@ pub fn register(req: RegisterRequest, attestation_cert: &[u8], attestation_key: 
     tbs_vec.extend_from_slice(key_handle.as_bytes());
     tbs_vec.extend_from_slice(&user_public_key);
 
-    let att_key_pair = signature::EcdsaKeyPair::from_pkcs8(&signature::ECDSA_P256_SHA256_ASN1_SIGNING, attestation_key, &random)?;
-
-    let sig = att_key_pair.sign(&rng, tbs_vec.as_slice())?;
-
-    let signature = sig.as_ref().to_vec();
+    let att_key_pair = EcdsaSigningKey::from_pkcs8_der(attestation_key)?;
+    let sig: Signature = att_key_pair.sign(tbs_vec.as_slice());
+    let signature = sig.to_der().as_bytes().to_vec();
 
     Ok((
         RegisterResponse {
@@ -95,12 +87,7 @@ pub fn sign(req: AuthenticateRequest, signing_key: &SigningKey, counter: u32, us
     match control {
         U2F_AUTH_CHECK_ONLY => Err(Error::U2FErrorCode(U2F_SW_CONDITIONS_NOT_SATISFIED)),
         U2F_AUTH_ENFORCE | U2F_AUTH_DONT_ENFORCE => {
-            let rng = rand::SystemRandom::new();
-            let key_pair = signature::EcdsaKeyPair::from_pkcs8(
-                &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
-                signing_key.private_key.as_slice(),
-                &SystemRandom::new(),
-            )?;
+            let key_pair = EcdsaSigningKey::from_pkcs8_der(signing_key.private_key.as_slice())?;
 
             let mut tbs_vec = Vec::with_capacity(U2F_AUTH_MAX_DATA_TBS_SIZE);
             tbs_vec.extend_from_slice(&application);
@@ -108,8 +95,8 @@ pub fn sign(req: AuthenticateRequest, signing_key: &SigningKey, counter: u32, us
             tbs_vec.extend_from_slice(&counter.to_be_bytes());
             tbs_vec.extend_from_slice(&challenge);
 
-            let sig = key_pair.sign(&rng, tbs_vec.as_slice())?;
-            let signature = sig.as_ref().to_vec();
+            let sig: Signature = key_pair.sign(tbs_vec.as_slice());
+            let signature = sig.to_der().as_bytes().to_vec();
 
             Ok(AuthenticateResponse {
                 user_presence,

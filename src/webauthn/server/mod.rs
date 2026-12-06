@@ -1,11 +1,14 @@
-use ring::{
-    signature,
-    signature::{UnparsedPublicKey, VerificationAlgorithm},
+use p256::pkcs8::DecodePublicKey;
+use rsa::{
+    pkcs1::der::{asn1::AnyRef, Decode},
+    pkcs8::spki::SubjectPublicKeyInfoRef,
+    signature::Verifier,
+    traits::PublicKeyParts,
+    BigUint,
 };
-use rsa::pkcs1::{der::Encode, RsaPublicKey, UintRef};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use webpki::{EndEntityCert, SignatureAlgorithm};
+use x509_parser::certificate::X509Certificate;
 
 use crate::{
     base64::*,
@@ -13,9 +16,9 @@ use crate::{
         error::{CredentialError, Error},
         proto::{
             constants::{
-                ECDAA_CURVE_ED25519, ECDSA_CURVE_P256, ECDSA_CURVE_P384, ECDSA_Y_PREFIX_UNCOMPRESSED, WEBAUTHN_REQUEST_TYPE_CREATE,
-                WEBAUTHN_REQUEST_TYPE_GET, WEBAUTHN_USER_PRESENT_FLAG, WEBAUTHN_USER_VERIFIED_FLAG, WEBAUTH_PUBLIC_KEY_TYPE_EC2,
-                WEBAUTH_PUBLIC_KEY_TYPE_OKP, WEBAUTH_PUBLIC_KEY_TYPE_RSA,
+                ECDAA_CURVE_ED25519, ECDSA_CURVE_P256, ECDSA_CURVE_P384, WEBAUTHN_REQUEST_TYPE_CREATE, WEBAUTHN_REQUEST_TYPE_GET,
+                WEBAUTHN_USER_PRESENT_FLAG, WEBAUTHN_USER_VERIFIED_FLAG, WEBAUTH_PUBLIC_KEY_TYPE_EC2, WEBAUTH_PUBLIC_KEY_TYPE_OKP,
+                WEBAUTH_PUBLIC_KEY_TYPE_RSA,
             },
             raw_message::{
                 AttestationObject, AttestationStatement, AuthenticatorData, Coordinates, CoseAlgorithmIdentifier, CoseKeyInfo,
@@ -189,9 +192,12 @@ impl CredentialCreationVerifier {
         }
     }
 
-    pub fn get_cert(&self) -> Result<EndEntityCert<'_>, Error> {
+    /// The certificate whose public key verified the attestation signature of a packed, fido-u2f or
+    /// android-key statement. It is set only after `verify` has checked that signature, and the
+    /// certificate chain is not validated against any trusted root.
+    pub fn get_cert(&self) -> Result<X509Certificate<'_>, Error> {
         if let Some(cert) = &self.cert {
-            webpki::EndEntityCert::try_from(cert.as_slice()).map_err(Error::WebPkiError)
+            crate::x509::parse_certificate(cert.as_slice()).map_err(Error::CertificateError)
         } else {
             Err(Error::Other("certificate is missing or has not been verified yet".to_string()))
         }
@@ -276,11 +282,8 @@ impl CredentialCreationVerifier {
                         let mut msg = attestation.raw_auth_data.clone();
                         msg.append(&mut client_data_hash);
 
-                        self.cert = Some(cert.clone());
-                        let web_cert = webpki::EndEntityCert::try_from(cert.as_slice())?;
-                        if let Err(e) = web_cert.verify_signature(get_alg_from_cose(packed.alg), msg.as_slice(), packed.sig.as_slice()) {
-                            return Err(Error::WebPkiError(e));
-                        }
+                        verify_attestation_signature(&cert, packed.alg.into(), msg.as_slice(), packed.sig.as_slice())?;
+                        self.cert = Some(cert);
                     }
 
                     _ => {
@@ -296,8 +299,16 @@ impl CredentialCreationVerifier {
                 if let Some(serde_cbor::Value::Array(mut cert_arr)) = fido_u2f.x5c {
                     match cert_arr.pop() {
                         Some(serde_cbor::Value::Bytes(cert)) => {
-                            let mut public_key_u2f = match &attested_credential_data.credential_public_key.key_info {
-                                CoseKeyInfo::EC2(ec2) => ec2.coords.to_vec(),
+                            // FIDO U2F only defines uncompressed P-256 credential keys (65-byte point).
+                            let credential_key = &attested_credential_data.credential_public_key;
+                            let mut public_key_u2f = match &credential_key.key_info {
+                                CoseKeyInfo::EC2(ec2)
+                                    if CoseAlgorithmIdentifier::from(credential_key.alg) == CoseAlgorithmIdentifier::ES256
+                                        && ec2.curve == ECDSA_CURVE_P256
+                                        && matches!(&ec2.coords, Coordinates::Uncompressed { x, y } if x.len() == 32 && y.len() == 32) =>
+                                {
+                                    ec2.coords.to_vec()
+                                }
                                 _ => {
                                     return Err(Error::Other("Invalid key type".to_owned()));
                                 }
@@ -308,11 +319,8 @@ impl CredentialCreationVerifier {
                             msg.append(&mut attested_credential_data.credential_id.clone());
                             msg.append(&mut public_key_u2f);
 
-                            self.cert = Some(cert.clone());
-                            let web_cert = webpki::EndEntityCert::try_from(cert.as_slice())?;
-                            if let Err(e) = web_cert.verify_signature(&webpki::ECDSA_P256_SHA256, msg.as_slice(), fido_u2f.sig.as_slice()) {
-                                return Err(Error::WebPkiError(e));
-                            }
+                            verify_attestation_signature(&cert, CoseAlgorithmIdentifier::ES256, msg.as_slice(), fido_u2f.sig.as_slice())?;
+                            self.cert = Some(cert);
                         }
 
                         _ => {
@@ -329,13 +337,8 @@ impl CredentialCreationVerifier {
                             let mut msg = attestation.raw_auth_data.clone();
                             msg.append(&mut client_data_hash);
 
-                            self.cert = Some(cert.clone());
-                            let web_cert = webpki::EndEntityCert::try_from(cert.as_slice())?;
-                            if let Err(e) =
-                                web_cert.verify_signature(get_alg_from_cose(android_key.alg), msg.as_slice(), android_key.sig.as_slice())
-                            {
-                                return Err(Error::WebPkiError(e));
-                            }
+                            verify_attestation_signature(&cert, android_key.alg.into(), msg.as_slice(), android_key.sig.as_slice())?;
+                            self.cert = Some(cert);
                         }
 
                         _ => {
@@ -502,12 +505,67 @@ impl CredentialRequestBuilder {
     }
 }
 
-fn get_alg_from_cose(id: i64) -> &'static SignatureAlgorithm {
-    match CoseAlgorithmIdentifier::from(id) {
-        CoseAlgorithmIdentifier::ES256 => &webpki::ECDSA_P256_SHA256,
-        CoseAlgorithmIdentifier::RSA => &webpki::RSA_PKCS1_2048_8192_SHA256,
-        _ => &webpki::ECDSA_P256_SHA256,
+/// Verifies an attestation statement signature with the public key of the given attestation
+/// certificate. `alg` is the COSE algorithm the attestation statement declares.
+fn verify_attestation_signature(cert_der: &[u8], alg: CoseAlgorithmIdentifier, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
+    let cert = crate::x509::parse_certificate(cert_der).map_err(Error::CertificateError)?;
+    let spki = cert.public_key().raw;
+    let key_error = |e: &dyn std::fmt::Display| Error::CertificateError(format!("Unusable certificate public key: {e}"));
+    let invalid = || Error::CredentialError(CredentialError::AttestationSignature);
+
+    match alg {
+        CoseAlgorithmIdentifier::ES256 => {
+            let key = p256::ecdsa::VerifyingKey::from_public_key_der(spki).map_err(|e| key_error(&e))?;
+            let sig = p256::ecdsa::Signature::from_der(sig).map_err(|_| invalid())?;
+            key.verify(msg, &sig).map_err(|_| invalid())
+        }
+
+        CoseAlgorithmIdentifier::ES384 => {
+            let key = p384::ecdsa::VerifyingKey::from_public_key_der(spki).map_err(|e| key_error(&e))?;
+            let sig = p384::ecdsa::Signature::from_der(sig).map_err(|_| invalid())?;
+            key.verify(msg, &sig).map_err(|_| invalid())
+        }
+
+        CoseAlgorithmIdentifier::RSA => {
+            let key = rsa::pkcs1v15::VerifyingKey::<Sha256>::new(rsa_public_key_from_spki(spki).map_err(Error::CertificateError)?);
+            let sig = rsa::pkcs1v15::Signature::try_from(sig).map_err(|_| invalid())?;
+            key.verify(msg, &sig).map_err(|_| invalid())
+        }
+
+        _ => Err(Error::CredentialError(CredentialError::Other(format!(
+            "Unsupported attestation algorithm {}",
+            i64::from(alg)
+        )))),
     }
+}
+
+/// Builds an RSA public key with the limits ring's `RSA_PKCS1_2048_8192_SHA256` enforced:
+/// a modulus of 2048 to 8192 bits.
+fn rsa_public_key(n: &[u8], e: &[u8]) -> Result<rsa::RsaPublicKey, String> {
+    let key = rsa::RsaPublicKey::new_with_max_size(BigUint::from_bytes_be(n), BigUint::from_bytes_be(e), 8192)
+        .map_err(|e| format!("Invalid RSA public key: {e}"))?;
+    if key.n().bits() < 2048 {
+        return Err("RSA public key is smaller than 2048 bits".to_owned());
+    }
+    Ok(key)
+}
+
+/// Strictly decodes an RSA SubjectPublicKeyInfo: `rsaEncryption` with NULL parameters, a byte-aligned
+/// BIT STRING, and a DER `RSAPublicKey` with no trailing data.
+fn rsa_public_key_from_spki(spki_der: &[u8]) -> Result<rsa::RsaPublicKey, String> {
+    let spki = SubjectPublicKeyInfoRef::from_der(spki_der).map_err(|e| format!("Invalid SubjectPublicKeyInfo: {e}"))?;
+    spki.algorithm
+        .assert_algorithm_oid(rsa::pkcs1::ALGORITHM_OID)
+        .map_err(|_| "Certificate public key is not an RSA key".to_owned())?;
+    if spki.algorithm.parameters != Some(AnyRef::NULL) {
+        return Err("RSA public key parameters must be NULL".to_owned());
+    }
+    let key_bytes = spki
+        .subject_public_key
+        .as_bytes()
+        .ok_or_else(|| "RSA public key BIT STRING is not byte aligned".to_owned())?;
+    let key = rsa::pkcs1::RsaPublicKey::from_der(key_bytes).map_err(|e| format!("Invalid RSA public key: {e}"))?;
+    rsa_public_key(key.modulus.as_bytes(), key.public_exponent.as_bytes())
 }
 
 pub struct CredentialRequestVerifier {
@@ -627,55 +685,7 @@ impl CredentialRequestVerifier {
         let mut msg = raw_auth_data;
         msg.append(&mut client_data_hash);
 
-        let mut key = Vec::new();
-
-        match &self.credential_pub.key_info {
-            CoseKeyInfo::OKP(ed25519) => match ed25519.coords {
-                Coordinates::Compressed { x, y: _ } => {
-                    key.append(&mut x.to_vec());
-                }
-
-                Coordinates::Uncompressed { x, y: _ } => {
-                    key.append(&mut x.to_vec());
-                }
-
-                _ => return Err(Error::Other("Expected coordinates found nothing".to_owned())),
-            },
-
-            CoseKeyInfo::EC2(ec2) => match ec2.coords {
-                Coordinates::Compressed { x, y } => {
-                    key.push(y);
-                    key.append(&mut x.to_vec());
-                }
-
-                Coordinates::Uncompressed { x, y } => {
-                    key.push(ECDSA_Y_PREFIX_UNCOMPRESSED);
-                    key.append(&mut x.to_vec());
-                    key.append(&mut y.to_vec());
-                }
-
-                _ => return Err(Error::Other("Expected coordinates found nothing".to_owned())),
-            },
-            CoseKeyInfo::RSA(rsa) => {
-                let modulus = UintRef::new(rsa.n.as_slice()).map_err(|_| Error::Other("Invalid modulus".to_owned()))?;
-                let public_exponent = UintRef::new(rsa.e.as_slice()).map_err(|_| Error::Other("Invalid public exponent".to_owned()))?;
-
-                let public_key = RsaPublicKey { modulus, public_exponent };
-
-                key.append(
-                    public_key
-                        .to_der()
-                        .map_err(|_| Error::Other("Public key with invalid modulus and/or public_exponent".to_owned()))?
-                        .as_mut(),
-                );
-            }
-        }
-
-        let signature_alg = get_ring_alg_from_cose(self.credential_pub.alg, &self.credential_pub.key_info)?;
-        let public_key = UnparsedPublicKey::new(signature_alg, key.as_slice());
-        public_key
-            .verify(msg.as_slice(), signature.as_slice())
-            .map_err(|_| Error::CredentialError(CredentialError::Other(String::from("Invalid public key or signature"))))?;
+        verify_assertion_signature(&self.credential_pub, msg.as_slice(), signature.as_slice())?;
 
         if auth_data.sign_count < self.sign_count {
             return Err(Error::CredentialError(CredentialError::Other(String::from(
@@ -693,28 +703,295 @@ impl CredentialRequestVerifier {
     }
 }
 
-fn get_ring_alg_from_cose(id: i64, key_info: &CoseKeyInfo) -> Result<&'static dyn VerificationAlgorithm, Error> {
-    match (CoseAlgorithmIdentifier::from(id), key_info) {
-        (CoseAlgorithmIdentifier::Ed25519, CoseKeyInfo::OKP(okp)) => match okp.curve {
-            ECDAA_CURVE_ED25519 => Ok(&signature::ED25519),
-            _ => Err(Error::CredentialError(CredentialError::Other(String::from(
-                "Unsupported algorithm",
-            )))),
-        },
-        (CoseAlgorithmIdentifier::ES256, CoseKeyInfo::EC2(ec2)) => match ec2.curve {
-            ECDSA_CURVE_P256 => Ok(&signature::ECDSA_P256_SHA256_ASN1),
-            ECDSA_CURVE_P384 => Ok(&signature::ECDSA_P384_SHA384_ASN1),
-            _ => Err(Error::CredentialError(CredentialError::Other(String::from(
-                "Unsupported algorithm",
-            )))),
-        },
-        (CoseAlgorithmIdentifier::RSA, CoseKeyInfo::RSA(_)) => Ok(&signature::RSA_PKCS1_2048_8192_SHA256),
-        _ => Err(Error::CredentialError(CredentialError::Other(String::from(
-            "Unsupported algorithm",
-        )))),
+/// Verifies an assertion signature over `authenticatorData || SHA-256(clientDataJSON)` with the
+/// credential's public key. The COSE algorithm must match the key type and curve.
+fn verify_assertion_signature(credential_pub: &CredentialPublicKey, msg: &[u8], signature: &[u8]) -> Result<(), Error> {
+    let unsupported = || Error::CredentialError(CredentialError::Other(String::from("Unsupported algorithm")));
+    let invalid = || Error::CredentialError(CredentialError::Other(String::from("Invalid public key or signature")));
+
+    match (CoseAlgorithmIdentifier::from(credential_pub.alg), &credential_pub.key_info) {
+        (CoseAlgorithmIdentifier::Ed25519, CoseKeyInfo::OKP(okp)) => {
+            if okp.curve != ECDAA_CURVE_ED25519 {
+                return Err(unsupported());
+            }
+            let x = match &okp.coords {
+                Coordinates::Compressed { x, .. } | Coordinates::Uncompressed { x, .. } => x,
+                Coordinates::None => return Err(Error::Other("Expected coordinates found nothing".to_owned())),
+            };
+            let key_bytes: &[u8; 32] = x.as_slice().try_into().map_err(|_| invalid())?;
+            let key = ed25519_dalek::VerifyingKey::from_bytes(key_bytes).map_err(|_| invalid())?;
+            let sig = ed25519_dalek::Signature::from_slice(signature).map_err(|_| invalid())?;
+            // Strict verification also rejects small-order public keys and non-canonical signatures.
+            key.verify_strict(msg, &sig).map_err(|_| invalid())
+        }
+
+        (CoseAlgorithmIdentifier::ES256, CoseKeyInfo::EC2(ec2)) if ec2.curve == ECDSA_CURVE_P256 => {
+            let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1_point(&ec2.coords)?).map_err(|_| invalid())?;
+            let sig = p256::ecdsa::Signature::from_der(signature).map_err(|_| invalid())?;
+            key.verify(msg, &sig).map_err(|_| invalid())
+        }
+
+        (CoseAlgorithmIdentifier::ES384, CoseKeyInfo::EC2(ec2)) if ec2.curve == ECDSA_CURVE_P384 => {
+            let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(&sec1_point(&ec2.coords)?).map_err(|_| invalid())?;
+            let sig = p384::ecdsa::Signature::from_der(signature).map_err(|_| invalid())?;
+            key.verify(msg, &sig).map_err(|_| invalid())
+        }
+
+        (CoseAlgorithmIdentifier::RSA, CoseKeyInfo::RSA(rsa_key)) => {
+            let public_key = rsa_public_key(&rsa_key.n, &rsa_key.e).map_err(Error::Other)?;
+            let key = rsa::pkcs1v15::VerifyingKey::<Sha256>::new(public_key);
+            let sig = rsa::pkcs1v15::Signature::try_from(signature).map_err(|_| invalid())?;
+            key.verify(msg, &sig).map_err(|_| invalid())
+        }
+
+        _ => Err(unsupported()),
     }
 }
+
+fn sec1_point(coords: &Coordinates) -> Result<Vec<u8>, Error> {
+    match coords {
+        Coordinates::None => Err(Error::Other("Expected coordinates found nothing".to_owned())),
+        _ => Ok(coords.to_vec()),
+    }
+}
+
 fn guid_bytes_to_string(guid: &[u8; 16]) -> Option<String> {
     let uuid = uuid::Uuid::from_slice(guid).ok()?;
     Some(uuid.hyphenated().to_string())
+}
+
+#[cfg(test)]
+mod attestation_signature_tests {
+    use super::*;
+    use rsa::{
+        pkcs8::DecodePrivateKey,
+        signature::{SignatureEncoding, Signer},
+    };
+
+    // Self-signed test certificates and their PKCS#8 keys, generated with openssl.
+    const P256_CERT: &[u8] = include_bytes!("testdata/p256.crt.der");
+    const P256_KEY: &[u8] = include_bytes!("testdata/p256.key.der");
+    const P384_CERT: &[u8] = include_bytes!("testdata/p384.crt.der");
+    const P384_KEY: &[u8] = include_bytes!("testdata/p384.key.der");
+    const RSA_CERT: &[u8] = include_bytes!("testdata/rsa.crt.der");
+    const RSA_KEY: &[u8] = include_bytes!("testdata/rsa.key.der");
+
+    const MSG: &[u8] = b"authenticatorData || clientDataHash";
+
+    fn sign(alg: CoseAlgorithmIdentifier, msg: &[u8]) -> Vec<u8> {
+        match alg {
+            CoseAlgorithmIdentifier::ES256 => {
+                let sig: p256::ecdsa::Signature = p256::ecdsa::SigningKey::from_pkcs8_der(P256_KEY).unwrap().sign(msg);
+                sig.to_der().as_bytes().to_vec()
+            }
+            CoseAlgorithmIdentifier::ES384 => {
+                let sig: p384::ecdsa::Signature = p384::ecdsa::SigningKey::from_pkcs8_der(P384_KEY).unwrap().sign(msg);
+                sig.to_der().as_bytes().to_vec()
+            }
+            CoseAlgorithmIdentifier::RSA => {
+                let key = rsa::RsaPrivateKey::from_pkcs8_der(RSA_KEY).unwrap();
+                rsa::pkcs1v15::SigningKey::<Sha256>::new(key).sign(msg).to_vec()
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn verifies_each_supported_algorithm() {
+        for (alg, cert) in [
+            (CoseAlgorithmIdentifier::ES256, P256_CERT),
+            (CoseAlgorithmIdentifier::ES384, P384_CERT),
+            (CoseAlgorithmIdentifier::RSA, RSA_CERT),
+        ] {
+            let sig = sign(alg, MSG);
+            verify_attestation_signature(cert, alg, MSG, &sig).unwrap_or_else(|e| panic!("{alg:?}: {e}"));
+
+            // A different message must not verify with the same signature.
+            assert!(
+                matches!(
+                    verify_attestation_signature(cert, alg, b"tampered", &sig),
+                    Err(Error::CredentialError(CredentialError::AttestationSignature))
+                ),
+                "{alg:?} accepted a signature over another message"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_algorithm_that_does_not_match_the_certificate_key() {
+        let sig = sign(CoseAlgorithmIdentifier::ES256, MSG);
+        assert!(verify_attestation_signature(P256_CERT, CoseAlgorithmIdentifier::ES384, MSG, &sig).is_err());
+        assert!(verify_attestation_signature(P256_CERT, CoseAlgorithmIdentifier::RSA, MSG, &sig).is_err());
+        assert!(verify_attestation_signature(RSA_CERT, CoseAlgorithmIdentifier::ES256, MSG, &sig).is_err());
+    }
+
+    #[test]
+    fn rejects_unsupported_attestation_algorithm() {
+        // A valid ES256 signature must not pass when the statement declares another algorithm.
+        let sig = sign(CoseAlgorithmIdentifier::ES256, MSG);
+        for alg in [
+            CoseAlgorithmIdentifier::Ed25519,
+            CoseAlgorithmIdentifier::RS1,
+            CoseAlgorithmIdentifier::NotSupported,
+        ] {
+            assert!(verify_attestation_signature(P256_CERT, alg, MSG, &sig).is_err(), "{alg:?} accepted");
+        }
+    }
+
+    #[test]
+    fn rejects_certificate_with_trailing_data() {
+        let mut cert = P256_CERT.to_vec();
+        cert.push(0);
+        let sig = sign(CoseAlgorithmIdentifier::ES256, MSG);
+        assert!(matches!(
+            verify_attestation_signature(&cert, CoseAlgorithmIdentifier::ES256, MSG, &sig),
+            Err(Error::CertificateError(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_certificate_with_mismatched_signature_algorithms() {
+        // Rewrite the outer signatureAlgorithm (the last ecdsa-with-SHA256 OID) to ecdsa-with-SHA384,
+        // leaving the TBSCertificate's copy untouched.
+        const ECDSA_SHA256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+        let mut cert = P256_CERT.to_vec();
+        let last = cert.windows(ECDSA_SHA256.len()).rposition(|w| w == ECDSA_SHA256).unwrap();
+        cert[last + 7] = 0x03;
+        assert!(crate::x509::parse_certificate(P256_CERT).is_ok());
+        assert!(crate::x509::parse_certificate(&cert).is_err());
+    }
+
+    #[test]
+    fn rsa_public_key_enforces_2048_to_8192_bits() {
+        let e = [0x01, 0x00, 0x01];
+        // A 1024-bit modulus left-padded to 256 bytes, the length the COSE parser requires.
+        let padded_1024 = [vec![0u8; 128], vec![0xff; 128]].concat();
+        assert!(rsa_public_key(&padded_1024, &e).is_err());
+        assert!(rsa_public_key(&[0xff; 256], &e).is_ok());
+        assert!(rsa_public_key(&[0xff; 1024], &e).is_ok());
+        assert!(rsa_public_key(&[0xff; 1025], &e).is_err());
+    }
+
+    /// Registers a credential with slauth's authenticator, then swaps its `none` attestation for a
+    /// packed statement over the same authenticatorData, signed with `sign_alg`'s test key and
+    /// declaring `declared_alg` with `cert` as `x5c`.
+    fn verify_packed_registration(
+        declared_alg: CoseAlgorithmIdentifier,
+        sign_alg: CoseAlgorithmIdentifier,
+        cert: &[u8],
+    ) -> (Result<CredentialCreationResult, Error>, CredentialCreationVerifier) {
+        use crate::webauthn::{
+            authenticator::WebauthnAuthenticator,
+            proto::raw_message::{AttestationFlags, Packed},
+        };
+
+        let options = CredentialCreationBuilder::new()
+            .challenge("Y2hhbGxlbmdl".to_owned())
+            .user("dXNlcg".to_owned(), "user".to_owned(), "user".to_owned(), None)
+            .rp("localhost".to_owned(), None, Some("localhost".to_owned()))
+            .add_public_key_credential_param(vec![CoseAlgorithmIdentifier::ES256])
+            .build()
+            .unwrap();
+
+        let created = WebauthnAuthenticator::generate_credential_creation_response(
+            options.clone(),
+            uuid::Uuid::nil(),
+            vec![1, 2, 3, 4],
+            Some("http://localhost".to_owned()),
+            AttestationFlags::UserPresent as u8 | AttestationFlags::AttestedCredentialDataIncluded as u8,
+        )
+        .unwrap();
+
+        let mut credential = created.credential_response;
+        let response = credential.response.as_mut().unwrap();
+        let mut attestation = AttestationObject::from_bytes(response.attestation_object.as_ref().unwrap()).unwrap();
+
+        let client_data_hash = Sha256::digest(&response.client_data_json).to_vec();
+        let msg = [attestation.raw_auth_data.as_slice(), client_data_hash.as_slice()].concat();
+        attestation.fmt = "packed".to_owned();
+        attestation.att_stmt = Some(AttestationStatement::Packed(Packed {
+            alg: declared_alg.into(),
+            sig: sign(sign_alg, &msg),
+            x5c: Some(serde_cbor::Value::Array(vec![serde_cbor::Value::Bytes(cert.to_vec())])),
+            ecdaa_key_id: None,
+        }));
+        response.attestation_object = Some(attestation.to_bytes().unwrap());
+
+        let mut verifier = CredentialCreationVerifier::new(credential.into(), options, "http://localhost");
+        (verifier.verify(), verifier)
+    }
+
+    #[test]
+    fn packed_es384_attestation_verifies_end_to_end() {
+        let (result, verifier) = verify_packed_registration(CoseAlgorithmIdentifier::ES384, CoseAlgorithmIdentifier::ES384, P384_CERT);
+        result.expect("packed ES384 attestation with the P-384 certificate");
+
+        let expected = crate::x509::parse_certificate(P384_CERT).unwrap();
+        assert_eq!(verifier.get_cert().unwrap().public_key().raw, expected.public_key().raw);
+    }
+
+    #[test]
+    fn failed_packed_attestation_keeps_no_certificate() {
+        // Declared ES256 with a P-384 certificate: verification fails, and get_cert() must not
+        // return the certificate whose signature check failed.
+        let (result, verifier) = verify_packed_registration(CoseAlgorithmIdentifier::ES256, CoseAlgorithmIdentifier::ES384, P384_CERT);
+        assert!(result.is_err());
+        assert!(verifier.get_cert().is_err());
+    }
+
+    fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        match content.len() {
+            len @ 0..=0x7f => out.push(len as u8),
+            len @ 0x80..=0xff => out.extend_from_slice(&[0x81, len as u8]),
+            len => out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]),
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    #[test]
+    fn rsa_spki_decoding_is_strict() {
+        const RSA_ENCRYPTION_OID: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+        const NULL: &[u8] = &[0x05, 0x00];
+
+        let cert = crate::x509::parse_certificate(RSA_CERT).unwrap();
+        let rsa_public_key_der = SubjectPublicKeyInfoRef::from_der(cert.public_key().raw)
+            .unwrap()
+            .subject_public_key
+            .raw_bytes()
+            .to_vec();
+        let spki = |params: &[u8], unused_bits: u8, key: &[u8]| {
+            let algorithm = der(0x30, &[RSA_ENCRYPTION_OID, params].concat());
+            let bit_string = der(0x03, &[&[unused_bits][..], key].concat());
+            der(0x30, &[algorithm, bit_string].concat())
+        };
+
+        assert!(rsa_public_key_from_spki(&spki(NULL, 0, &rsa_public_key_der)).is_ok());
+        // Parameters must be present and NULL.
+        assert!(rsa_public_key_from_spki(&spki(&[], 0, &rsa_public_key_der)).is_err());
+        assert!(rsa_public_key_from_spki(&spki(RSA_ENCRYPTION_OID, 0, &rsa_public_key_der)).is_err());
+        // The BIT STRING must be byte aligned.
+        assert!(rsa_public_key_from_spki(&spki(NULL, 1, &rsa_public_key_der)).is_err());
+        // No trailing data after the RSAPublicKey.
+        assert!(rsa_public_key_from_spki(&spki(NULL, 0, &[rsa_public_key_der.as_slice(), &[0]].concat())).is_err());
+    }
+
+    #[test]
+    fn rejects_small_order_ed25519_key() {
+        // Identity point as both public key and R, with S = 0: a non-strict verifier accepts this
+        // "signature" over any message without anyone holding a private key.
+        let mut identity = vec![0u8; 32];
+        identity[0] = 1;
+        let credential_pub = CredentialPublicKey {
+            key_type: 1,
+            alg: CoseAlgorithmIdentifier::Ed25519.into(),
+            key_info: CoseKeyInfo::OKP(crate::webauthn::proto::raw_message::OKP {
+                curve: ECDAA_CURVE_ED25519,
+                coords: Coordinates::Compressed { x: identity.clone(), y: 2 },
+            }),
+        };
+        let signature = [identity, vec![0u8; 32]].concat();
+        assert!(verify_assertion_signature(&credential_pub, MSG, &signature).is_err());
+    }
 }

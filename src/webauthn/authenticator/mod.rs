@@ -9,7 +9,7 @@ use crate::{
         authenticator::responses::AuthenticatorCredentialCreationResponse,
         error::Error,
         proto::{
-            constants::{ECDAA_CURVE_ED25519, ECDSA_CURVE_P256, WEBAUTHN_FORMAT_NONE, WEBAUTHN_REQUEST_TYPE_CREATE},
+            constants::{ECDAA_CURVE_ED25519, ECDSA_CURVE_P256, ECDSA_CURVE_P384, WEBAUTHN_FORMAT_NONE, WEBAUTHN_REQUEST_TYPE_CREATE},
             raw_message::{
                 AttestationFlags, AttestationObject, AttestedCredentialData, AuthenticatorData, Coordinates, CoseAlgorithmIdentifier,
                 CoseKeyInfo, CredentialPublicKey, Message, Rsa, EC2, OKP,
@@ -20,7 +20,7 @@ use crate::{
 };
 use ed25519_dalek::{pkcs8::EncodePublicKey, SignatureError, Signer};
 use hmac::digest::Digest;
-use p256::{ecdsa::VerifyingKey, pkcs8::ObjectIdentifier};
+use p256::pkcs8::ObjectIdentifier;
 use rand_core::OsRng;
 use rsa::{
     pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey},
@@ -53,6 +53,8 @@ use crate::webauthn::{
 const OID_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
 const OID_EC: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+const OID_SECP256R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+const OID_SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
 
 #[derive(Debug)]
 pub enum WebauthnCredentialRequestError {
@@ -215,7 +217,7 @@ impl WebauthnAuthenticator {
                         curve: ECDAA_CURVE_ED25519,
                         coords: Coordinates::Compressed {
                             y: if bytes[31] & 1 == 0 { 0x02 } else { 0x03 },
-                            x: bytes,
+                            x: bytes.to_vec(),
                         },
                     }),
                     BASE64.encode(serde_cbor::to_vec(&private_key)?),
@@ -225,7 +227,7 @@ impl WebauthnAuthenticator {
 
             CoseAlgorithmIdentifier::ES256 => {
                 let secret_key = p256::ecdsa::SigningKey::random(&mut OsRng);
-                let verifying_key = VerifyingKey::from(&secret_key);
+                let verifying_key = p256::ecdsa::VerifyingKey::from(&secret_key);
                 let points = verifying_key.to_encoded_point(false);
                 let y = points.y().ok_or(WebauthnCredentialRequestError::CouldNotGenerateKey)?;
                 let x = points.x().ok_or(WebauthnCredentialRequestError::CouldNotGenerateKey)?;
@@ -237,8 +239,31 @@ impl WebauthnAuthenticator {
                     CoseKeyInfo::EC2(EC2 {
                         curve: ECDSA_CURVE_P256,
                         coords: Coordinates::Uncompressed {
-                            y: (*y).into(),
-                            x: (*x).into(),
+                            x: x.to_vec(),
+                            y: y.to_vec(),
+                        },
+                    }),
+                    BASE64.encode(serde_cbor::to_vec(&private_key)?),
+                    verifying_key.to_public_key_der()?.to_vec(),
+                )
+            }
+
+            CoseAlgorithmIdentifier::ES384 => {
+                let secret_key = p384::ecdsa::SigningKey::random(&mut OsRng);
+                let verifying_key = p384::ecdsa::VerifyingKey::from(&secret_key);
+                let points = verifying_key.to_encoded_point(false);
+                let y = points.y().ok_or(WebauthnCredentialRequestError::CouldNotGenerateKey)?;
+                let x = points.x().ok_or(WebauthnCredentialRequestError::CouldNotGenerateKey)?;
+                let private_key = PrivateKeyResponse {
+                    private_key: secret_key.to_bytes().to_vec(),
+                    key_alg: alg,
+                };
+                (
+                    CoseKeyInfo::EC2(EC2 {
+                        curve: ECDSA_CURVE_P384,
+                        coords: Coordinates::Uncompressed {
+                            x: x.to_vec(),
+                            y: y.to_vec(),
                         },
                     }),
                     BASE64.encode(serde_cbor::to_vec(&private_key)?),
@@ -396,6 +421,13 @@ impl WebauthnAuthenticator {
                 let (sig, _) = key.sign([auth_data_bytes, client_data_hash].concat().as_slice());
                 Ok(sig.to_der().to_vec())
             }
+            CoseAlgorithmIdentifier::ES384 => {
+                // ES384 signs with SHA-384, which is p384's default digest for `Signer`.
+                let key = p384::ecdsa::SigningKey::from_pkcs8_der(private_key_response.private_key.as_slice())
+                    .or(p384::ecdsa::SigningKey::try_from(private_key_response.private_key.as_slice()))?;
+                let sig: p384::ecdsa::Signature = key.sign([auth_data_bytes, client_data_hash].concat().as_slice());
+                Ok(sig.to_der().to_vec())
+            }
             CoseAlgorithmIdentifier::RSA => {
                 let key = rsa::RsaPrivateKey::from_pkcs1_der(&private_key_response.private_key)
                     .or(rsa::RsaPrivateKey::from_pkcs8_der(&private_key_response.private_key))?;
@@ -425,6 +457,11 @@ impl WebauthnAuthenticator {
                     .or(p256::ecdsa::SigningKey::try_from(private_key_response.private_key.as_slice()))?;
                 Ok(BASE64_URLSAFE_NOPAD.encode(key.to_pkcs8_der()?.as_bytes()))
             }
+            CoseAlgorithmIdentifier::ES384 => {
+                let key = p384::ecdsa::SigningKey::from_pkcs8_der(private_key_response.private_key.as_slice())
+                    .or(p384::ecdsa::SigningKey::try_from(private_key_response.private_key.as_slice()))?;
+                Ok(BASE64_URLSAFE_NOPAD.encode(key.to_pkcs8_der()?.as_bytes()))
+            }
             CoseAlgorithmIdentifier::RSA => {
                 let key = rsa::RsaPrivateKey::from_pkcs1_der(&private_key_response.private_key)
                     .or(rsa::RsaPrivateKey::from_pkcs8_der(&private_key_response.private_key))?;
@@ -440,7 +477,8 @@ impl WebauthnAuthenticator {
             .decode(private_key.as_str())
             .or(BASE64_URLSAFE_NOPAD.decode(private_key.as_str()))?;
 
-        match PrivateKeyInfo::try_from(private_key_bytes.as_slice())?.algorithm.oid {
+        let algorithm = PrivateKeyInfo::try_from(private_key_bytes.as_slice())?.algorithm;
+        match algorithm.oid {
             OID_ED25519 => {
                 let key = ed25519_dalek::SigningKey::try_from(private_key_bytes.as_slice())
                     .or(ed25519_dalek::SigningKey::from_pkcs8_der(private_key_bytes.as_slice()))?;
@@ -461,23 +499,39 @@ impl WebauthnAuthenticator {
                 Ok(BASE64.encode(serde_cbor::to_vec(&private_key)?))
             }
 
-            OID_EC => {
-                let key = p256::ecdsa::SigningKey::from_pkcs8_der(private_key_bytes.as_slice())
-                    .or(p256::ecdsa::SigningKey::try_from(private_key_bytes.as_slice()))?;
-                let private_key = PrivateKeyResponse {
-                    private_key: key.to_bytes().to_vec(),
-                    key_alg: CoseAlgorithmIdentifier::ES256,
-                };
-                Ok(BASE64.encode(serde_cbor::to_vec(&private_key)?))
-            }
+            OID_EC => match algorithm.parameters_oid()? {
+                OID_SECP256R1 => {
+                    let key = p256::ecdsa::SigningKey::from_pkcs8_der(private_key_bytes.as_slice())?;
+                    let private_key = PrivateKeyResponse {
+                        private_key: key.to_bytes().to_vec(),
+                        key_alg: CoseAlgorithmIdentifier::ES256,
+                    };
+                    Ok(BASE64.encode(serde_cbor::to_vec(&private_key)?))
+                }
+                OID_SECP384R1 => {
+                    let key = p384::ecdsa::SigningKey::from_pkcs8_der(private_key_bytes.as_slice())?;
+                    let private_key = PrivateKeyResponse {
+                        private_key: key.to_bytes().to_vec(),
+                        key_alg: CoseAlgorithmIdentifier::ES384,
+                    };
+                    Ok(BASE64.encode(serde_cbor::to_vec(&private_key)?))
+                }
+                _ => Err(WebauthnCredentialRequestError::AlgorithmNotSupported),
+            },
 
             _ => Err(WebauthnCredentialRequestError::AlgorithmNotSupported),
         }
     }
 
+    /// Picks the algorithm for a new credential. ES384 always wins when the RP accepts it, wherever it
+    /// sits in the RP's list; otherwise the RP's order decides among the algorithms we support.
     fn find_first_supported_algorithm(
         pub_key_cred_params: &[CoseAlgorithmIdentifier],
     ) -> Result<CoseAlgorithmIdentifier, WebauthnCredentialRequestError> {
+        if pub_key_cred_params.contains(&CoseAlgorithmIdentifier::ES384) {
+            return Ok(CoseAlgorithmIdentifier::ES384);
+        }
+
         let possible_credential_types = [
             CoseAlgorithmIdentifier::Ed25519,
             CoseAlgorithmIdentifier::ES256,
@@ -513,6 +567,37 @@ fn test_first_alg() {
 
     let alg = WebauthnAuthenticator::find_first_supported_algorithm(&params2).unwrap();
     assert_eq!(alg, CoseAlgorithmIdentifier::ES256);
+
+    // ES384 is preferred even when the RP lists it after other supported algorithms.
+    let params3 = [
+        CoseAlgorithmIdentifier::ES256,
+        CoseAlgorithmIdentifier::Ed25519,
+        CoseAlgorithmIdentifier::RSA,
+        CoseAlgorithmIdentifier::ES384,
+    ];
+
+    let alg = WebauthnAuthenticator::find_first_supported_algorithm(&params3).unwrap();
+    assert_eq!(alg, CoseAlgorithmIdentifier::ES384);
+}
+
+#[test]
+fn test_es384_private_key_pkcs8_round_trip() {
+    let (_, private_key, _) = WebauthnAuthenticator::generate_attestation_object(
+        CoseAlgorithmIdentifier::ES384,
+        Uuid::nil(),
+        &[1, 2, 3, 4],
+        "localhost",
+        AttestationFlags::UserPresent as u8,
+    )
+    .unwrap();
+
+    let pkcs8 = WebauthnAuthenticator::convert_private_key_to_pkcs8_der(private_key.clone()).unwrap();
+    let round_tripped = WebauthnAuthenticator::convert_pkcs8_der_to_custom_private_key(pkcs8).unwrap();
+
+    let original: PrivateKeyResponse = serde_cbor::from_slice(&BASE64.decode(private_key).unwrap()).unwrap();
+    let converted: PrivateKeyResponse = serde_cbor::from_slice(&BASE64.decode(round_tripped).unwrap()).unwrap();
+    assert_eq!(converted.key_alg, CoseAlgorithmIdentifier::ES384);
+    assert_eq!(converted.private_key, original.private_key);
 }
 
 #[test]
@@ -520,6 +605,7 @@ fn test_credential_generation() {
     for alg in [
         CoseAlgorithmIdentifier::Ed25519,
         CoseAlgorithmIdentifier::ES256,
+        CoseAlgorithmIdentifier::ES384,
         CoseAlgorithmIdentifier::RSA,
     ] {
         let user_uuid = Uuid::new_v4();
@@ -585,15 +671,33 @@ fn test_credential_generation() {
                 )
                 .unwrap();
 
+                let public_key = verif_res.unwrap().public_key;
+
+                // A tampered signature must be rejected, so the check below cannot pass vacuously.
+                let mut tampered = req_credential.clone();
+                if let Some(sig) = tampered.response.as_mut().and_then(|r| r.signature.as_mut()) {
+                    let last = sig.len() - 1;
+                    sig[last] ^= 0x01;
+                }
+                let mut tampered_verifier = CredentialRequestVerifier::new(
+                    tampered.into(),
+                    public_key.clone(),
+                    req_option.clone(),
+                    "http://localhost",
+                    user_uuid.as_bytes().as_slice(),
+                    0,
+                );
+                assert!(tampered_verifier.verify().is_err(), "{alg:?} accepted a tampered signature");
+
                 let mut req_verifier = CredentialRequestVerifier::new(
                     req_credential.into(),
-                    verif_res.unwrap().public_key,
+                    public_key,
                     req_option,
                     "http://localhost",
                     user_uuid.as_bytes().as_slice(),
                     0,
                 );
-                assert!(req_verifier.verify().is_ok())
+                assert!(req_verifier.verify().is_ok(), "{alg:?} assertion did not verify")
             }
             Err(e) => {
                 panic!("{e:?}")
