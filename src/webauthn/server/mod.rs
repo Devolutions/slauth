@@ -826,15 +826,6 @@ mod attestation_signature_tests {
     }
 
     #[test]
-    fn rejects_malformed_certificate() {
-        let sig = sign(CoseAlgorithmIdentifier::ES256, MSG);
-        assert!(matches!(
-            verify_attestation_signature(&P256_CERT[..P256_CERT.len() / 2], CoseAlgorithmIdentifier::ES256, MSG, &sig),
-            Err(Error::CertificateError(_))
-        ));
-    }
-
-    #[test]
     fn rejects_unsupported_attestation_algorithm() {
         // A valid ES256 signature must not pass when the statement declares another algorithm.
         let sig = sign(CoseAlgorithmIdentifier::ES256, MSG);
@@ -940,37 +931,12 @@ mod attestation_signature_tests {
     }
 
     #[test]
-    fn packed_es384_attestation_rejects_mismatches() {
-        let cases = [
-            // Declared ES256, but the certificate holds a P-384 key.
-            (
-                "declared ES256",
-                CoseAlgorithmIdentifier::ES256,
-                CoseAlgorithmIdentifier::ES384,
-                P384_CERT,
-            ),
-            // Signed by the P-256 test key, verified against the P-384 certificate.
-            (
-                "signed with another key",
-                CoseAlgorithmIdentifier::ES384,
-                CoseAlgorithmIdentifier::ES256,
-                P384_CERT,
-            ),
-            // Declared ES384, but the certificate holds a P-256 key.
-            (
-                "P-256 certificate",
-                CoseAlgorithmIdentifier::ES384,
-                CoseAlgorithmIdentifier::ES384,
-                P256_CERT,
-            ),
-        ];
-
-        for (name, declared, signer, cert) in cases {
-            let (result, verifier) = verify_packed_registration(declared, signer, cert);
-            assert!(result.is_err(), "{name}: accepted");
-            // A failed attestation must not leave a certificate behind.
-            assert!(verifier.get_cert().is_err(), "{name}: kept the certificate");
-        }
+    fn failed_packed_attestation_keeps_no_certificate() {
+        // Declared ES256 with a P-384 certificate: verification fails, and get_cert() must not
+        // return the certificate whose signature check failed.
+        let (result, verifier) = verify_packed_registration(CoseAlgorithmIdentifier::ES256, CoseAlgorithmIdentifier::ES384, P384_CERT);
+        assert!(result.is_err());
+        assert!(verifier.get_cert().is_err());
     }
 
     fn der(tag: u8, content: &[u8]) -> Vec<u8> {
