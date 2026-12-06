@@ -192,7 +192,9 @@ impl CredentialCreationVerifier {
         }
     }
 
-    /// The attestation certificate (`x5c[0]`) once `verify` has checked the attestation signature.
+    /// The certificate whose public key verified the attestation signature of a packed, fido-u2f or
+    /// android-key statement. It is set only after `verify` has checked that signature, and the
+    /// certificate chain is not validated against any trusted root.
     pub fn get_cert(&self) -> Result<X509Certificate<'_>, Error> {
         if let Some(cert) = &self.cert {
             crate::x509::parse_certificate(cert.as_slice()).map_err(Error::CertificateError)
@@ -280,8 +282,8 @@ impl CredentialCreationVerifier {
                         let mut msg = attestation.raw_auth_data.clone();
                         msg.append(&mut client_data_hash);
 
-                        self.cert = Some(cert.clone());
                         verify_attestation_signature(&cert, packed.alg.into(), msg.as_slice(), packed.sig.as_slice())?;
+                        self.cert = Some(cert);
                     }
 
                     _ => {
@@ -317,8 +319,8 @@ impl CredentialCreationVerifier {
                             msg.append(&mut attested_credential_data.credential_id.clone());
                             msg.append(&mut public_key_u2f);
 
-                            self.cert = Some(cert.clone());
                             verify_attestation_signature(&cert, CoseAlgorithmIdentifier::ES256, msg.as_slice(), fido_u2f.sig.as_slice())?;
+                            self.cert = Some(cert);
                         }
 
                         _ => {
@@ -335,8 +337,8 @@ impl CredentialCreationVerifier {
                             let mut msg = attestation.raw_auth_data.clone();
                             msg.append(&mut client_data_hash);
 
-                            self.cert = Some(cert.clone());
                             verify_attestation_signature(&cert, android_key.alg.into(), msg.as_slice(), android_key.sig.as_slice())?;
+                            self.cert = Some(cert);
                         }
 
                         _ => {
@@ -503,8 +505,8 @@ impl CredentialRequestBuilder {
     }
 }
 
-/// Verifies an attestation statement signature with the public key of the attestation certificate
-/// (`x5c[0]`). `alg` is the COSE algorithm the attestation statement declares.
+/// Verifies an attestation statement signature with the public key of the given attestation
+/// certificate. `alg` is the COSE algorithm the attestation statement declares.
 fn verify_attestation_signature(cert_der: &[u8], alg: CoseAlgorithmIdentifier, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
     let cert = crate::x509::parse_certificate(cert_der).map_err(Error::CertificateError)?;
     let spki = cert.public_key().raw;

@@ -111,7 +111,8 @@ public sealed class WebAuthnCreationResponse : IDisposable
     /// and must not include <see cref="AttestationFlags.ExtensionDataIncluded"/>.
     /// </param>
     /// <param name="algorithms">
-    /// Algorithms the relying party will accept, in preference order. slauth picks the first it supports.
+    /// Algorithms the relying party will accept, in preference order. slauth picks <see cref="CoseAlgorithm.Es384"/>
+    /// whenever it is listed, wherever it appears; otherwise it picks the first algorithm it supports.
     /// </param>
     public static WebAuthnCreationResponse Create(
         string aaguid,

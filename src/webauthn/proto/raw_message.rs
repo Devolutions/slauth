@@ -619,7 +619,6 @@ pub enum CoseAlgorithmIdentifier {
     RS1 = -65535,
     #[default]
     NotSupported,
-    // Declared last so the serde variant indices of the variants above stay unchanged.
     ES384 = -35,
 }
 
