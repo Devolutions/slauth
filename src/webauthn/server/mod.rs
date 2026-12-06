@@ -881,6 +881,98 @@ mod attestation_signature_tests {
         assert!(rsa_public_key(&[0xff; 1025], &e).is_err());
     }
 
+    /// Registers a credential with slauth's authenticator, then swaps its `none` attestation for a
+    /// packed statement over the same authenticatorData, signed with `sign_alg`'s test key and
+    /// declaring `declared_alg` with `cert` as `x5c`.
+    fn verify_packed_registration(
+        declared_alg: CoseAlgorithmIdentifier,
+        sign_alg: CoseAlgorithmIdentifier,
+        cert: &[u8],
+    ) -> (Result<CredentialCreationResult, Error>, CredentialCreationVerifier) {
+        use crate::webauthn::{
+            authenticator::WebauthnAuthenticator,
+            proto::raw_message::{AttestationFlags, Packed},
+        };
+
+        let options = CredentialCreationBuilder::new()
+            .challenge("Y2hhbGxlbmdl".to_owned())
+            .user("dXNlcg".to_owned(), "user".to_owned(), "user".to_owned(), None)
+            .rp("localhost".to_owned(), None, Some("localhost".to_owned()))
+            .add_public_key_credential_param(vec![CoseAlgorithmIdentifier::ES256])
+            .build()
+            .unwrap();
+
+        let created = WebauthnAuthenticator::generate_credential_creation_response(
+            options.clone(),
+            uuid::Uuid::nil(),
+            vec![1, 2, 3, 4],
+            Some("http://localhost".to_owned()),
+            AttestationFlags::UserPresent as u8 | AttestationFlags::AttestedCredentialDataIncluded as u8,
+        )
+        .unwrap();
+
+        let mut credential = created.credential_response;
+        let response = credential.response.as_mut().unwrap();
+        let mut attestation = AttestationObject::from_bytes(response.attestation_object.as_ref().unwrap()).unwrap();
+
+        let client_data_hash = Sha256::digest(&response.client_data_json).to_vec();
+        let msg = [attestation.raw_auth_data.as_slice(), client_data_hash.as_slice()].concat();
+        attestation.fmt = "packed".to_owned();
+        attestation.att_stmt = Some(AttestationStatement::Packed(Packed {
+            alg: declared_alg.into(),
+            sig: sign(sign_alg, &msg),
+            x5c: Some(serde_cbor::Value::Array(vec![serde_cbor::Value::Bytes(cert.to_vec())])),
+            ecdaa_key_id: None,
+        }));
+        response.attestation_object = Some(attestation.to_bytes().unwrap());
+
+        let mut verifier = CredentialCreationVerifier::new(credential.into(), options, "http://localhost");
+        (verifier.verify(), verifier)
+    }
+
+    #[test]
+    fn packed_es384_attestation_verifies_end_to_end() {
+        let (result, verifier) = verify_packed_registration(CoseAlgorithmIdentifier::ES384, CoseAlgorithmIdentifier::ES384, P384_CERT);
+        result.expect("packed ES384 attestation with the P-384 certificate");
+
+        let expected = crate::x509::parse_certificate(P384_CERT).unwrap();
+        assert_eq!(verifier.get_cert().unwrap().public_key().raw, expected.public_key().raw);
+    }
+
+    #[test]
+    fn packed_es384_attestation_rejects_mismatches() {
+        let cases = [
+            // Declared ES256, but the certificate holds a P-384 key.
+            (
+                "declared ES256",
+                CoseAlgorithmIdentifier::ES256,
+                CoseAlgorithmIdentifier::ES384,
+                P384_CERT,
+            ),
+            // Signed by the P-256 test key, verified against the P-384 certificate.
+            (
+                "signed with another key",
+                CoseAlgorithmIdentifier::ES384,
+                CoseAlgorithmIdentifier::ES256,
+                P384_CERT,
+            ),
+            // Declared ES384, but the certificate holds a P-256 key.
+            (
+                "P-256 certificate",
+                CoseAlgorithmIdentifier::ES384,
+                CoseAlgorithmIdentifier::ES384,
+                P256_CERT,
+            ),
+        ];
+
+        for (name, declared, signer, cert) in cases {
+            let (result, verifier) = verify_packed_registration(declared, signer, cert);
+            assert!(result.is_err(), "{name}: accepted");
+            // A failed attestation must not leave a certificate behind.
+            assert!(verifier.get_cert().is_err(), "{name}: kept the certificate");
+        }
+    }
+
     fn der(tag: u8, content: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];
         match content.len() {

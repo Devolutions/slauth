@@ -716,3 +716,151 @@ fn test_cose_algorithm_serde_indices_are_stable() {
         CoseAlgorithmIdentifier::RSA
     );
 }
+
+#[cfg(test)]
+mod credential_public_key_parse_tests {
+    use super::*;
+
+    const ES256: i128 = -7;
+    const ES384: i128 = -35;
+    const EDDSA: i128 = -8;
+    const RS256: i128 = -257;
+
+    /// Builds a COSE key map from `(label, value)` pairs.
+    fn cose(entries: &[(i128, Value)]) -> Value {
+        Value::Map(entries.iter().map(|(k, v)| (Value::Integer(*k), v.clone())).collect())
+    }
+
+    fn bytes(len: usize) -> Value {
+        Value::Bytes(vec![7; len])
+    }
+
+    fn ec2(alg: i128, crv: i128, x: Value, y: Value) -> Value {
+        cose(&[
+            (1, Value::Integer(2)),
+            (3, Value::Integer(alg)),
+            (-1, Value::Integer(crv)),
+            (-2, x),
+            (-3, y),
+        ])
+    }
+
+    #[test]
+    fn accepts_well_formed_keys() {
+        let cases = [
+            ("ES256 uncompressed", ec2(ES256, 1, bytes(32), bytes(32))),
+            ("ES256 compressed", ec2(ES256, 1, bytes(32), Value::Bool(true))),
+            ("ES384 uncompressed", ec2(ES384, 2, bytes(48), bytes(48))),
+            ("ES384 compressed", ec2(ES384, 2, bytes(48), Value::Bool(false))),
+            (
+                "Ed25519",
+                cose(&[
+                    (1, Value::Integer(1)),
+                    (3, Value::Integer(EDDSA)),
+                    (-1, Value::Integer(6)),
+                    (-2, bytes(32)),
+                    (-3, Value::Bool(false)),
+                ]),
+            ),
+            (
+                "RS256",
+                cose(&[(1, Value::Integer(3)), (3, Value::Integer(RS256)), (-1, bytes(256)), (-2, bytes(3))]),
+            ),
+        ];
+
+        for (name, value) in cases {
+            if let Err(e) = CredentialPublicKey::from_value(&value) {
+                panic!("{name}: rejected a well-formed key: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_keys() {
+        let cases = [
+            ("not a map", Value::Array(vec![])),
+            (
+                "missing kty",
+                cose(&[
+                    (3, Value::Integer(ES256)),
+                    (-1, Value::Integer(1)),
+                    (-2, bytes(32)),
+                    (-3, bytes(32)),
+                ]),
+            ),
+            (
+                "missing alg",
+                cose(&[(1, Value::Integer(2)), (-1, Value::Integer(1)), (-2, bytes(32)), (-3, bytes(32))]),
+            ),
+            ("unsupported alg (ES512)", ec2(-36, 3, bytes(66), bytes(66))),
+            (
+                "kty does not match alg",
+                cose(&[
+                    (1, Value::Integer(1)),
+                    (3, Value::Integer(ES256)),
+                    (-1, Value::Integer(1)),
+                    (-2, bytes(32)),
+                    (-3, bytes(32)),
+                ]),
+            ),
+            (
+                "missing curve",
+                cose(&[(1, Value::Integer(2)), (3, Value::Integer(ES256)), (-2, bytes(32)), (-3, bytes(32))]),
+            ),
+            ("ES256 on P-384", ec2(ES256, 2, bytes(48), bytes(48))),
+            ("ES384 on P-256", ec2(ES384, 1, bytes(32), bytes(32))),
+            ("ES384 on P-521", ec2(ES384, 3, bytes(66), bytes(66))),
+            (
+                "missing x",
+                cose(&[
+                    (1, Value::Integer(2)),
+                    (3, Value::Integer(ES256)),
+                    (-1, Value::Integer(1)),
+                    (-3, bytes(32)),
+                ]),
+            ),
+            (
+                "missing y",
+                cose(&[
+                    (1, Value::Integer(2)),
+                    (3, Value::Integer(ES256)),
+                    (-1, Value::Integer(1)),
+                    (-2, bytes(32)),
+                ]),
+            ),
+            ("ES256 x too short", ec2(ES256, 1, bytes(31), bytes(32))),
+            ("ES256 x too long", ec2(ES256, 1, bytes(33), bytes(32))),
+            ("ES256 y too long", ec2(ES256, 1, bytes(32), bytes(48))),
+            ("ES384 with 32-byte coordinates", ec2(ES384, 2, bytes(32), bytes(32))),
+            ("ES384 y too short", ec2(ES384, 2, bytes(48), bytes(47))),
+            ("x is not bytes", ec2(ES256, 1, Value::Integer(1), bytes(32))),
+            ("y is neither bytes nor bool", ec2(ES256, 1, bytes(32), Value::Integer(1))),
+            (
+                "Ed25519 x too short",
+                cose(&[
+                    (1, Value::Integer(1)),
+                    (3, Value::Integer(EDDSA)),
+                    (-1, Value::Integer(6)),
+                    (-2, bytes(31)),
+                    (-3, Value::Bool(false)),
+                ]),
+            ),
+            (
+                "RSA modulus not 256 bytes",
+                cose(&[(1, Value::Integer(3)), (3, Value::Integer(RS256)), (-1, bytes(255)), (-2, bytes(3))]),
+            ),
+            (
+                "RSA exponent not 3 bytes",
+                cose(&[(1, Value::Integer(3)), (3, Value::Integer(RS256)), (-1, bytes(256)), (-2, bytes(4))]),
+            ),
+            (
+                "RSA missing exponent",
+                cose(&[(1, Value::Integer(3)), (3, Value::Integer(RS256)), (-1, bytes(256))]),
+            ),
+        ];
+
+        for (name, value) in cases {
+            assert!(CredentialPublicKey::from_value(&value).is_err(), "{name}: accepted a malformed key");
+        }
+    }
+}

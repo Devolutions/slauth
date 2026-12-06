@@ -802,3 +802,111 @@ impl TpmVendor {
         }
     }
 }
+
+#[cfg(test)]
+mod verify_public_key_tests {
+    use super::*;
+    use crate::webauthn::proto::{
+        constants::{ECDSA_CURVE_P521, WEBAUTH_PUBLIC_KEY_TYPE_EC2},
+        raw_message::EC2,
+    };
+
+    /// Serializes an ECC `TPMT_PUBLIC` (`pubArea`) for `curve` with the given point.
+    fn ecc_pub_area(curve: TpmEccCurve, x: &[u8], y: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(TpmAlgId::ECC as u16).to_be_bytes()); // type
+        buf.extend_from_slice(&(TpmAlgId::SHA256 as u16).to_be_bytes()); // nameAlg
+        buf.extend_from_slice(&0u32.to_be_bytes()); // objectAttributes
+        buf.extend_from_slice(&0u16.to_be_bytes()); // authPolicy (empty)
+        buf.extend_from_slice(&(TpmAlgId::NULL as u16).to_be_bytes()); // symmetric
+        buf.extend_from_slice(&(TpmAlgId::ECDSA as u16).to_be_bytes()); // scheme
+        buf.extend_from_slice(&(curve as u16).to_be_bytes()); // curveID
+        buf.extend_from_slice(&(TpmAlgId::NULL as u16).to_be_bytes()); // kdf
+        buf.extend_from_slice(&(x.len() as u16).to_be_bytes());
+        buf.extend_from_slice(x);
+        buf.extend_from_slice(&(y.len() as u16).to_be_bytes());
+        buf.extend_from_slice(y);
+        buf
+    }
+
+    fn tpm(pub_area: Vec<u8>) -> TPM {
+        TPM {
+            ver: Value::Text("2.0".to_owned()),
+            alg: CoseAlgorithmIdentifier::RSA.into(),
+            sig: vec![],
+            x5c: None,
+            cert_info: vec![],
+            pub_area,
+        }
+    }
+
+    fn ec2_key(alg: CoseAlgorithmIdentifier, curve: i64, x: &[u8], y: &[u8]) -> CredentialPublicKey {
+        CredentialPublicKey {
+            key_type: WEBAUTH_PUBLIC_KEY_TYPE_EC2,
+            alg: alg.into(),
+            key_info: CoseKeyInfo::EC2(EC2 {
+                curve,
+                coords: Coordinates::Uncompressed {
+                    x: x.to_vec(),
+                    y: y.to_vec(),
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn accepts_matching_es384_key() {
+        let (x, y) = ([1u8; 48], [2u8; 48]);
+        let tpm = tpm(ecc_pub_area(TpmEccCurve::NISTP384, &x, &y));
+        tpm.verify_public_key(&ec2_key(CoseAlgorithmIdentifier::ES384, ECDSA_CURVE_P384, &x, &y))
+            .expect("matching ES384 key and P-384 pubArea");
+
+        // Same curve, different point.
+        let other = ec2_key(CoseAlgorithmIdentifier::ES384, ECDSA_CURVE_P384, &x, &[3u8; 48]);
+        assert!(matches!(
+            tpm.verify_public_key(&other),
+            Err(Error::TpmError(TpmError::PublicKeyCoordinatesMismatch))
+        ));
+    }
+
+    #[test]
+    fn rejects_curve_mismatch() {
+        // ES384/P-384 credential against a P-256 pubArea, and ES256/P-256 against a P-384 pubArea.
+        let es384 = ec2_key(CoseAlgorithmIdentifier::ES384, ECDSA_CURVE_P384, &[1u8; 48], &[2u8; 48]);
+        let p256_area = tpm(ecc_pub_area(TpmEccCurve::NISTP256, &[1u8; 32], &[2u8; 32]));
+        assert!(matches!(
+            p256_area.verify_public_key(&es384),
+            Err(Error::TpmError(TpmError::PublicKeyParametersMismatch(_)))
+        ));
+
+        let es256 = ec2_key(CoseAlgorithmIdentifier::ES256, ECDSA_CURVE_P256, &[1u8; 32], &[2u8; 32]);
+        let p384_area = tpm(ecc_pub_area(TpmEccCurve::NISTP384, &[1u8; 48], &[2u8; 48]));
+        assert!(matches!(
+            p384_area.verify_public_key(&es256),
+            Err(Error::TpmError(TpmError::PublicKeyParametersMismatch(_)))
+        ));
+
+        // The COSE algorithm must agree with the curves too: ES256 on P-384 everywhere.
+        let es256_on_p384 = ec2_key(CoseAlgorithmIdentifier::ES256, ECDSA_CURVE_P384, &[1u8; 48], &[2u8; 48]);
+        assert!(matches!(
+            p384_area.verify_public_key(&es256_on_p384),
+            Err(Error::TpmError(TpmError::PublicKeyParametersMismatch(_)))
+        ));
+    }
+
+    #[test]
+    fn rejects_p521() {
+        // P-521 has no supported COSE algorithm here, even when the COSE and TPM curves agree.
+        let (x, y) = ([1u8; 66], [2u8; 66]);
+        let tpm = tpm(ecc_pub_area(TpmEccCurve::NISTP521, &x, &y));
+        for alg in [CoseAlgorithmIdentifier::ES256, CoseAlgorithmIdentifier::ES384] {
+            assert!(
+                matches!(
+                    tpm.verify_public_key(&ec2_key(alg, ECDSA_CURVE_P521, &x, &y)),
+                    Err(Error::TpmError(TpmError::PublicKeyParametersMismatch(_)))
+                ),
+                "{alg:?} accepted a P-521 key"
+            );
+        }
+    }
+}
