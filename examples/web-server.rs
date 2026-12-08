@@ -1,5 +1,12 @@
+use axum::{
+    extract::{Request, State},
+    http::{header::HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+    Json, Router,
+};
 use rand::seq::IteratorRandom;
-use saphir::prelude::*;
 use serde_json::{json, Value};
 use slauth::{
     base64::*,
@@ -13,7 +20,10 @@ use slauth::{
         server::{CredentialCreationBuilder, CredentialCreationVerifier, CredentialRequestBuilder, CredentialRequestVerifier},
     },
 };
-use std::{collections::HashMap, sync::RwLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+};
 
 struct TestController {
     creds: RwLock<HashMap<String, (CredentialPublicKey, u32)>>,
@@ -43,170 +53,147 @@ impl From<slauth::webauthn::error::Error> for TestError {
     }
 }
 
-impl Responder for TestError {
-    fn respond_with_builder(self, builder: Builder, _ctx: &HttpContext) -> Builder {
+impl IntoResponse for TestError {
+    fn into_response(self) -> Response {
         match self {
-            TestError::Slauth(e) => builder.status(500).body(e.to_string()),
-            TestError::Internal => builder.status(500),
+            TestError::Slauth(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            TestError::Internal => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     }
 }
 
-#[controller(name = "webauthn")]
-impl TestController {
-    #[get("/register")]
-    async fn register_request(&self) -> Result<Json<Value>, TestError> {
-        let uuid = BASE64.encode("e1aea4d6-d2ee-4218-9f1c-5ccddadaa1a7");
-        let builder = CredentialCreationBuilder::new()
-            .challenge(gen_challenge(WEBAUTHN_CHALLENGE_LENGTH))
-            .user(uuid.clone(), "lfauvel@devolutions.net".to_string(), "Luc Fauvel".to_string(), None)
-            .rp("localhost".to_string(), None, Some("localhost".to_string()))
-            .build();
+type AppState = Arc<TestController>;
 
-        match builder {
-            Ok(pubkey) => {
-                if let Ok(mut contexts) = self.reg_contexts.write() {
-                    contexts.insert(uuid, pubkey.clone());
-                }
-                Ok(Json(json!({ "publicKey": pubkey })))
+async fn register_request(State(this): State<AppState>) -> Result<Json<Value>, TestError> {
+    let uuid = BASE64.encode("e1aea4d6-d2ee-4218-9f1c-5ccddadaa1a7");
+    let builder = CredentialCreationBuilder::new()
+        .challenge(gen_challenge(WEBAUTHN_CHALLENGE_LENGTH))
+        .user(uuid.clone(), "lfauvel@devolutions.net".to_string(), "Luc Fauvel".to_string(), None)
+        .rp("localhost".to_string(), None, Some("localhost".to_string()))
+        .build();
+
+    match builder {
+        Ok(pubkey) => {
+            if let Ok(mut contexts) = this.reg_contexts.write() {
+                contexts.insert(uuid, pubkey.clone());
             }
-            Err(e) => {
-                dbg!(e);
-                Err(TestError::Internal)
-            }
+            Ok(Json(json!({ "publicKey": pubkey })))
         }
-    }
-
-    #[post("/register")]
-    async fn complete_register(&self, cred: Json<PublicKeyCredential>) -> Result<(), TestError> {
-        let cred = cred.into_inner();
-        let uuid = BASE64.encode("e1aea4d6-d2ee-4218-9f1c-5ccddadaa1a7");
-        if let Some(context) = self.reg_contexts.read().expect("should be ok").get(&uuid) {
-            let mut verifier = CredentialCreationVerifier::new(cred.clone(), context.clone(), "http://localhost");
-            if let Ok(result) = verifier.verify() {
-                self.creds.write().unwrap().insert(cred.id, (result.public_key, result.sign_count));
-            }
+        Err(e) => {
+            dbg!(e);
+            Err(TestError::Internal)
         }
-
-        Ok(())
-    }
-
-    #[get("/sign")]
-    async fn sign_request(&self) -> Result<Json<Value>, TestError> {
-        let mut builder = CredentialRequestBuilder::new()
-            .rp("localhost".to_string())
-            .challenge(gen_challenge(WEBAUTHN_CHALLENGE_LENGTH));
-        let uuid = BASE64.encode("e1aea4d6-d2ee-4218-9f1c-5ccddadaa1a7");
-        for (cred, _) in self.creds.read().unwrap().iter() {
-            builder = builder.allow_credential(cred.clone());
-        }
-        match builder.build() {
-            Ok(pubkey) => {
-                self.sign_contexts.write().unwrap().insert(uuid, pubkey.clone());
-                Ok(Json(json!({ "publicKey": pubkey })))
-            }
-            Err(e) => {
-                dbg!(e);
-                Err(TestError::Internal)
-            }
-        }
-    }
-
-    #[post("/sign")]
-    async fn complete_sign(&self, req: Json<PublicKeyCredential>) -> Result<(u16, String), TestError> {
-        let cred = req.into_inner();
-        let uuid = BASE64.encode("e1aea4d6-d2ee-4218-9f1c-5ccddadaa1a7");
-
-        let ctx_lock = self
-            .sign_contexts
-            .read()
-            .map_err(|_| CredentialError(CredE::Other("Synchronization error".to_string())))?;
-        let context = ctx_lock
-            .get(&uuid)
-            .ok_or(CredentialError(CredE::Other("Context not found".to_string())))?;
-
-        let creds_lock = self
-            .creds
-            .read()
-            .map_err(|_| CredentialError(CredE::Other("Synchronization error".to_string())))?;
-        let (cred_pub, sign_count) = creds_lock
-            .get(&cred.id)
-            .ok_or(CredentialError(CredE::Other("Credential not found".to_string())))?;
-
-        let mut verifier = CredentialRequestVerifier::new(
-            cred,
-            cred_pub.clone(),
-            context.clone(),
-            "http://localhost",
-            uuid.as_bytes(),
-            *sign_count,
-        );
-        let res = verifier.verify()?;
-        self.creds.write().unwrap().insert(uuid, (cred_pub.clone(), res.sign_count));
-        Ok((200, "it works".to_string()))
     }
 }
 
-pub struct CorsMiddleware;
-
-impl CorsMiddleware {
-    pub fn new() -> Self {
-        CorsMiddleware {}
-    }
-}
-
-impl Default for CorsMiddleware {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[middleware]
-impl CorsMiddleware {
-    // fn resolve(&self, req: &mut SyncRequest, res: &mut SyncResponse) -> RequestContinuation {
-    async fn next(&self, mut ctx: HttpContext, chain: &dyn MiddlewareChain) -> Result<HttpContext, SaphirError> {
-        let req = ctx.state.request_unchecked();
-        let headers = req.headers().clone();
-        let is_auth = req.uri().path().contains("/auth");
-
-        if req.method() == Method::OPTIONS.as_ref() {
-            ctx.after(Builder::new()
-                .header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS")
-                .header("Access-Control-Allow-Headers", "Auth-ID, WWW-Authenticate, auth-id, www-authenticate, authorization, Authorization, Origin, origin, Set-Cookie, set-cookie, Cookie, cookie, Code, Content-Type, content-type")
-                .status(StatusCode::NO_CONTENT)
-                .build()?);
-        } else {
-            ctx = chain.next(ctx).await?;
+async fn complete_register(State(this): State<AppState>, Json(cred): Json<PublicKeyCredential>) -> Result<(), TestError> {
+    let uuid = BASE64.encode("e1aea4d6-d2ee-4218-9f1c-5ccddadaa1a7");
+    if let Some(context) = this.reg_contexts.read().expect("should be ok").get(&uuid) {
+        let mut verifier = CredentialCreationVerifier::new(cred.clone(), context.clone(), "http://localhost");
+        if let Ok(result) = verifier.verify() {
+            this.creds.write().unwrap().insert(cred.id, (result.public_key, result.sign_count));
         }
+    }
 
-        let res = ctx.state.response_unchecked_mut();
+    Ok(())
+}
+
+async fn sign_request(State(this): State<AppState>) -> Result<Json<Value>, TestError> {
+    let mut builder = CredentialRequestBuilder::new()
+        .rp("localhost".to_string())
+        .challenge(gen_challenge(WEBAUTHN_CHALLENGE_LENGTH));
+    let uuid = BASE64.encode("e1aea4d6-d2ee-4218-9f1c-5ccddadaa1a7");
+    for (cred, _) in this.creds.read().unwrap().iter() {
+        builder = builder.allow_credential(cred.clone());
+    }
+    match builder.build() {
+        Ok(pubkey) => {
+            this.sign_contexts.write().unwrap().insert(uuid, pubkey.clone());
+            Ok(Json(json!({ "publicKey": pubkey })))
+        }
+        Err(e) => {
+            dbg!(e);
+            Err(TestError::Internal)
+        }
+    }
+}
+
+async fn complete_sign(State(this): State<AppState>, Json(cred): Json<PublicKeyCredential>) -> Result<(StatusCode, String), TestError> {
+    let uuid = BASE64.encode("e1aea4d6-d2ee-4218-9f1c-5ccddadaa1a7");
+
+    let ctx_lock = this
+        .sign_contexts
+        .read()
+        .map_err(|_| CredentialError(CredE::Other("Synchronization error".to_string())))?;
+    let context = ctx_lock
+        .get(&uuid)
+        .ok_or(CredentialError(CredE::Other("Context not found".to_string())))?;
+
+    let creds_lock = this
+        .creds
+        .read()
+        .map_err(|_| CredentialError(CredE::Other("Synchronization error".to_string())))?;
+    let (cred_pub, sign_count) = creds_lock
+        .get(&cred.id)
+        .ok_or(CredentialError(CredE::Other("Credential not found".to_string())))?;
+
+    let mut verifier = CredentialRequestVerifier::new(
+        cred,
+        cred_pub.clone(),
+        context.clone(),
+        "http://localhost",
+        uuid.as_bytes(),
+        *sign_count,
+    );
+    let res = verifier.verify()?;
+    this.creds.write().unwrap().insert(uuid, (cred_pub.clone(), res.sign_count));
+    Ok((StatusCode::OK, "it works".to_string()))
+}
+
+async fn cors_middleware(req: Request, next: Next) -> Response {
+    let headers = req.headers().clone();
+    let is_auth = req.uri().path().contains("/auth");
+
+    let mut res = if req.method() == Method::OPTIONS {
+        let mut res = StatusCode::NO_CONTENT.into_response();
         let res_headers = res.headers_mut();
+        res_headers.insert(
+            "Access-Control-Allow-Methods",
+            HeaderValue::from_static("GET, POST, PUT, DELETE, PATCH, OPTIONS"),
+        );
+        res_headers.insert("Access-Control-Allow-Headers", HeaderValue::from_static("Auth-ID, WWW-Authenticate, auth-id, www-authenticate, authorization, Authorization, Origin, origin, Set-Cookie, set-cookie, Cookie, cookie, Code, Content-Type, content-type"));
+        res
+    } else {
+        next.run(req).await
+    };
 
-        if let Some(Ok(origin)) = headers.get("Origin").map(|c| c.to_str()) {
-            res_headers.insert("Access-Control-Allow-Origin", origin.parse()?);
-        } else {
-            res_headers.insert("Access-Control-Allow-Origin", "*".parse()?);
-        }
+    let res_headers = res.headers_mut();
 
-        res_headers.insert("Access-Control-Expose-Headers", "Auth-ID, WWW-Authenticate, auth-id, www-authenticate, authorization, Authorization, Origin, origin, Set-Cookie, set-cookie, Cookie, cookie".parse()?);
-
-        if is_auth {
-            res_headers.insert("Access-Control-Allow-Credentials", "true".parse()?);
-        }
-
-        Ok(ctx)
+    if let Some(origin) = headers.get("Origin").filter(|c| c.to_str().is_ok()) {
+        res_headers.insert("Access-Control-Allow-Origin", origin.clone());
+    } else {
+        res_headers.insert("Access-Control-Allow-Origin", HeaderValue::from_static("*"));
     }
+
+    res_headers.insert("Access-Control-Expose-Headers", HeaderValue::from_static("Auth-ID, WWW-Authenticate, auth-id, www-authenticate, authorization, Authorization, Origin, origin, Set-Cookie, set-cookie, Cookie, cookie"));
+
+    if is_auth {
+        res_headers.insert("Access-Control-Allow-Credentials", HeaderValue::from_static("true"));
+    }
+
+    res
 }
 
 #[tokio::main]
-async fn main() -> Result<(), SaphirError> {
-    let server = Server::builder()
-        .configure_middlewares(|stack| stack.apply(CorsMiddleware::new(), vec!["/"], None))
-        .configure_router(|router| router.controller(TestController::new()))
-        .configure_listener(|listener_config| listener_config.interface("0.0.0.0:12345"))
-        .build();
+async fn main() -> std::io::Result<()> {
+    let app = Router::new()
+        .route("/webauthn/register", get(register_request).post(complete_register))
+        .route("/webauthn/sign", get(sign_request).post(complete_sign))
+        .with_state(Arc::new(TestController::new()))
+        .layer(middleware::from_fn(cors_middleware));
 
-    server.run().await
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:12345").await?;
+    axum::serve(listener, app).await
 }
 
 pub fn gen_challenge(len: usize) -> String {
