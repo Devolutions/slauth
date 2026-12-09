@@ -5,9 +5,9 @@ use crate::{
         proto::{
             constants::{
                 ECDSA_CURVE_P256, ECDSA_CURVE_P384, ECDSA_Y_PREFIX_NEGATIVE, ECDSA_Y_PREFIX_POSITIVE, ECDSA_Y_PREFIX_UNCOMPRESSED,
-                WEBAUTHN_FORMAT_ANDROID_KEY, WEBAUTHN_FORMAT_ANDROID_SAFETYNET, WEBAUTHN_FORMAT_FIDO_U2F, WEBAUTHN_FORMAT_NONE,
-                WEBAUTHN_FORMAT_PACKED, WEBAUTHN_FORMAT_TPM, WEBAUTH_PUBLIC_KEY_TYPE_EC2, WEBAUTH_PUBLIC_KEY_TYPE_OKP,
-                WEBAUTH_PUBLIC_KEY_TYPE_RSA,
+                ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_65_PUBLIC_KEY_LEN, WEBAUTHN_FORMAT_ANDROID_KEY, WEBAUTHN_FORMAT_ANDROID_SAFETYNET,
+                WEBAUTHN_FORMAT_FIDO_U2F, WEBAUTHN_FORMAT_NONE, WEBAUTHN_FORMAT_PACKED, WEBAUTHN_FORMAT_TPM, WEBAUTH_PUBLIC_KEY_TYPE_AKP,
+                WEBAUTH_PUBLIC_KEY_TYPE_EC2, WEBAUTH_PUBLIC_KEY_TYPE_OKP, WEBAUTH_PUBLIC_KEY_TYPE_RSA,
             },
             tpm::TPM,
         },
@@ -237,11 +237,18 @@ pub struct OKP {
     pub coords: Coordinates,
 }
 
+/// An ML-DSA public key in its FIPS 204 encoding (the AKP `pub` parameter).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AKP {
+    pub public: Vec<u8>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum CoseKeyInfo {
     OKP(OKP),
     EC2(EC2),
     RSA(Rsa),
+    AKP(AKP),
 }
 
 impl CoseKeyInfo {
@@ -250,6 +257,7 @@ impl CoseKeyInfo {
             CoseKeyInfo::OKP(_) => 1,
             CoseKeyInfo::EC2(_) => 2,
             CoseKeyInfo::RSA(_) => 3,
+            CoseKeyInfo::AKP(_) => 7,
         }
     }
 }
@@ -354,6 +362,24 @@ impl CredentialPublicKey {
                     key_info: CoseKeyInfo::RSA(Rsa { n, e }),
                 })
             }
+            (WEBAUTH_PUBLIC_KEY_TYPE_AKP, cose_alg @ (CoseAlgorithmIdentifier::MlDsa44 | CoseAlgorithmIdentifier::MlDsa65)) => {
+                let public_key_len = if cose_alg == CoseAlgorithmIdentifier::MlDsa44 {
+                    ML_DSA_44_PUBLIC_KEY_LEN
+                } else {
+                    ML_DSA_65_PUBLIC_KEY_LEN
+                };
+
+                let public = match map.get(&Value::Integer(-1)) {
+                    Some(Value::Bytes(public)) if public.len() == public_key_len => public.clone(),
+                    _ => return Err(Error::Other("ML-DSA public key missing or invalid".to_owned())),
+                };
+
+                Ok(CredentialPublicKey {
+                    key_type,
+                    alg,
+                    key_info: CoseKeyInfo::AKP(AKP { public }),
+                })
+            }
             _ => Err(Error::Other("Cose key type not supported".to_owned())),
         }
     }
@@ -408,6 +434,12 @@ impl CredentialPublicKey {
                 map.insert(3, Value::Integer(self.alg as i128));
                 map.insert(-1, Value::Bytes(value.n));
                 map.insert(-2, Value::Bytes(value.e));
+            }
+
+            CoseKeyInfo::AKP(value) => {
+                map.insert(1, Value::Integer(WEBAUTH_PUBLIC_KEY_TYPE_AKP as i128));
+                map.insert(3, Value::Integer(self.alg as i128));
+                map.insert(-1, Value::Bytes(value.public));
             }
         };
         to_vec(&map).map_err(Error::CborError)
@@ -620,6 +652,8 @@ pub enum CoseAlgorithmIdentifier {
     #[default]
     NotSupported,
     ES384 = -35,
+    MlDsa44 = -48,
+    MlDsa65 = -49,
 }
 
 impl From<i64> for CoseAlgorithmIdentifier {
@@ -629,6 +663,8 @@ impl From<i64> for CoseAlgorithmIdentifier {
             -257 => CoseAlgorithmIdentifier::RSA,
             -7 => CoseAlgorithmIdentifier::ES256,
             -35 => CoseAlgorithmIdentifier::ES384,
+            -48 => CoseAlgorithmIdentifier::MlDsa44,
+            -49 => CoseAlgorithmIdentifier::MlDsa65,
             -8 => CoseAlgorithmIdentifier::Ed25519,
             _ => CoseAlgorithmIdentifier::NotSupported,
         }
@@ -642,6 +678,8 @@ impl From<i32> for CoseAlgorithmIdentifier {
             -257 => CoseAlgorithmIdentifier::RSA,
             -7 => CoseAlgorithmIdentifier::ES256,
             -35 => CoseAlgorithmIdentifier::ES384,
+            -48 => CoseAlgorithmIdentifier::MlDsa44,
+            -49 => CoseAlgorithmIdentifier::MlDsa65,
             -8 => CoseAlgorithmIdentifier::Ed25519,
             _ => CoseAlgorithmIdentifier::NotSupported,
         }
@@ -655,6 +693,8 @@ impl From<CoseAlgorithmIdentifier> for i64 {
             CoseAlgorithmIdentifier::RSA => -257,
             CoseAlgorithmIdentifier::ES256 => -7,
             CoseAlgorithmIdentifier::ES384 => -35,
+            CoseAlgorithmIdentifier::MlDsa44 => -48,
+            CoseAlgorithmIdentifier::MlDsa65 => -49,
             CoseAlgorithmIdentifier::Ed25519 => -8,
             _ => -65536, //Unassigned
         }
@@ -698,7 +738,7 @@ fn test_coordinates_string_round_trip() {
 
 #[test]
 fn test_cose_algorithm_serde_indices_are_stable() {
-    // Packed CBOR serializes enum variants by index; adding ES384 must not shift existing ones.
+    // Packed CBOR serializes enum variants by index; new algorithms go last so existing ones keep theirs.
     for alg in [
         CoseAlgorithmIdentifier::Ed25519,
         CoseAlgorithmIdentifier::ES256,
@@ -706,6 +746,8 @@ fn test_cose_algorithm_serde_indices_are_stable() {
         CoseAlgorithmIdentifier::RS1,
         CoseAlgorithmIdentifier::NotSupported,
         CoseAlgorithmIdentifier::ES384,
+        CoseAlgorithmIdentifier::MlDsa44,
+        CoseAlgorithmIdentifier::MlDsa65,
     ] {
         let packed = serde_cbor::ser::to_vec_packed(&alg).unwrap();
         assert_eq!(serde_cbor::from_slice::<CoseAlgorithmIdentifier>(&packed).unwrap(), alg);
@@ -724,6 +766,8 @@ mod credential_public_key_parse_tests {
     const ES256: i128 = -7;
     const ES384: i128 = -35;
     const EDDSA: i128 = -8;
+    const ML_DSA_44: i128 = -48;
+    const ML_DSA_65: i128 = -49;
 
     /// Builds a COSE key map from `(label, value)` pairs.
     fn cose(entries: &[(i128, Value)]) -> Value {
@@ -766,6 +810,19 @@ mod credential_public_key_parse_tests {
                     (-2, bytes(31)),
                     (-3, Value::Bool(false)),
                 ]),
+            ),
+            // The AKP public key must be exactly the parameter set's FIPS 204 size.
+            (
+                "ML-DSA-44 with an ML-DSA-65 key",
+                cose(&[(1, Value::Integer(7)), (3, Value::Integer(ML_DSA_44)), (-1, bytes(1952))]),
+            ),
+            (
+                "ML-DSA-65 with an ML-DSA-44 key",
+                cose(&[(1, Value::Integer(7)), (3, Value::Integer(ML_DSA_65)), (-1, bytes(1312))]),
+            ),
+            (
+                "ML-DSA-65 under kty EC2",
+                cose(&[(1, Value::Integer(2)), (3, Value::Integer(ML_DSA_65)), (-1, bytes(1952))]),
             ),
         ];
 

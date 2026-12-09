@@ -29,6 +29,8 @@ public class WebAuthnTests
     [InlineData(CoseAlgorithm.Es384)]
     [InlineData(CoseAlgorithm.EdDsa)]
     [InlineData(CoseAlgorithm.Rs256)]
+    [InlineData(CoseAlgorithm.MlDsa44)]
+    [InlineData(CoseAlgorithm.MlDsa65)]
     public void Create_ProducesPrivateKeyAndAttestationObject(CoseAlgorithm algorithm)
     {
         using WebAuthnCreationResponse created = WebAuthnCreationResponse.Create(
@@ -43,6 +45,8 @@ public class WebAuthnTests
     [InlineData(CoseAlgorithm.Es384)]
     [InlineData(CoseAlgorithm.EdDsa)]
     [InlineData(CoseAlgorithm.Rs256)]
+    [InlineData(CoseAlgorithm.MlDsa44)]
+    [InlineData(CoseAlgorithm.MlDsa65)]
     public void Assertion_VerifiesAgainstTheAttestedPublicKey(CoseAlgorithm algorithm)
     {
         byte[] clientDataHash = SHA256.HashData(new byte[] { 1, 2, 3, 4 });
@@ -81,6 +85,19 @@ public class WebAuthnTests
         AttestationParser.CredentialPublicKey publicKey = AttestationParser.ReadPublicKey(authData);
 
         Assert.Equal((int)CoseAlgorithm.Es384, publicKey.Algorithm);
+    }
+
+    [Fact]
+    public void Create_KeepsMlDsaOverEs384()
+    {
+        // A post-quantum first choice must not be traded for ES384.
+        using WebAuthnCreationResponse created = WebAuthnCreationResponse.Create(
+            Aaguid, NewCredentialId(), RpId, CreationFlags, CoseAlgorithm.MlDsa65, CoseAlgorithm.Es256, CoseAlgorithm.Es384);
+
+        byte[] authData = AttestationParser.ReadAuthData(created.AttestationObject);
+        AttestationParser.CredentialPublicKey publicKey = AttestationParser.ReadPublicKey(authData);
+
+        Assert.Equal((int)CoseAlgorithm.MlDsa65, publicKey.Algorithm);
     }
 
     [Fact]

@@ -58,8 +58,16 @@ public enum CoseAlgorithm
     /// <summary>EdDSA over Ed25519.</summary>
     EdDsa = -8,
 
-    /// <summary>ECDSA over P-384 with SHA-384. slauth picks this whenever it is offered.</summary>
+    /// <summary>
+    /// ECDSA over P-384 with SHA-384. slauth picks this over <see cref="Es256"/> or <see cref="EdDsa"/> whenever it is offered.
+    /// </summary>
     Es384 = -35,
+
+    /// <summary>ML-DSA-44 (FIPS 204), a post-quantum signature.</summary>
+    MlDsa44 = -48,
+
+    /// <summary>ML-DSA-65 (FIPS 204), a post-quantum signature.</summary>
+    MlDsa65 = -49,
 
     /// <summary>RSASSA-PKCS1-v1_5 with SHA-256.</summary>
     Rs256 = -257,
@@ -111,8 +119,9 @@ public sealed class WebAuthnCreationResponse : IDisposable
     /// and must not include <see cref="AttestationFlags.ExtensionDataIncluded"/>.
     /// </param>
     /// <param name="algorithms">
-    /// Algorithms the relying party will accept, in preference order. slauth picks <see cref="CoseAlgorithm.Es384"/>
-    /// whenever it is listed, wherever it appears; otherwise it picks the first algorithm it supports.
+    /// Algorithms the relying party will accept, in preference order. slauth picks the first algorithm it supports,
+    /// except that <see cref="CoseAlgorithm.Es384"/> replaces a first choice of <see cref="CoseAlgorithm.Es256"/> or
+    /// <see cref="CoseAlgorithm.EdDsa"/> when it is listed anywhere. Other first choices, such as ML-DSA, are kept.
     /// </param>
     public static WebAuthnCreationResponse Create(
         string aaguid,

@@ -88,6 +88,6 @@ each OS job runs `./build.ps1 -Targets <its targets> -NoPack`, and one job copie
 ## Tests
 
 The tests exercise the real C ABI rather than a mock — they create credentials for ES256, ES384,
-EdDSA and RS256, sign assertions, verify the rpIdHash, round-trip a key through PKCS#8 and confirm it still signs,
+EdDSA, RS256, ML-DSA-44 and ML-DSA-65, sign assertions, verify the rpIdHash, round-trip a key through PKCS#8 and confirm it still signs,
 and loop the create/free cycle so a bad free surfaces as a crash. They need the host cdylib in
 `target/release`, which `build.ps1` produces.
