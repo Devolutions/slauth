@@ -40,6 +40,6 @@
 		"vite-plugin-wasm": "^3.5.0"
 	},
 	"dependencies": {
-		"@devolutions/slauth": "^0.7.21"
+		"@devolutions/slauth": "^0.9.0"
 	}
 }
