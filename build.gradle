@@ -26,7 +26,7 @@ properties.load(project.rootProject.file('local.properties').newDataInputStream(
 
 project('slauth') {
     ext {
-        libraryVersion = '0.8.0'
+        libraryVersion = '0.9.0'
     }
     publishing {
         repositories {
