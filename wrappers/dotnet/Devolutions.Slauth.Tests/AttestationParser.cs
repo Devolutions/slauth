@@ -17,7 +17,8 @@ internal static class AttestationParser
         byte[]? X,
         byte[]? Y,
         byte[]? Modulus,
-        byte[]? Exponent);
+        byte[]? Exponent,
+        byte[]? MlDsaPublicKey = null);
 
     /// <summary>Reads the authData member out of a CBOR attestation object.</summary>
     internal static byte[] ReadAuthData(byte[] attestationObject)
@@ -59,7 +60,7 @@ internal static class AttestationParser
         int members = reader.ReadStartMap() ?? throw new InvalidOperationException("Indefinite-length COSE key.");
 
         int algorithm = 0;
-        byte[]? x = null, y = null, modulus = null, exponent = null;
+        byte[]? x = null, y = null, modulus = null, exponent = null, mlDsaPublicKey = null;
         int keyType = 0;
 
         for (int i = 0; i < members; i++)
@@ -74,10 +75,14 @@ internal static class AttestationParser
                     algorithm = reader.ReadInt32();
                     break;
                 case -1:
-                    // crv for EC2/OKP, modulus for RSA — the key type disambiguates.
+                    // crv for EC2/OKP, modulus for RSA, pub for AKP (ML-DSA) — the key type disambiguates.
                     if (keyType == 3)
                     {
                         modulus = reader.ReadByteString();
+                    }
+                    else if (keyType == 7)
+                    {
+                        mlDsaPublicKey = reader.ReadByteString();
                     }
                     else
                     {
@@ -116,7 +121,7 @@ internal static class AttestationParser
         }
 
         reader.ReadEndMap();
-        return new CredentialPublicKey(algorithm, x, y, modulus, exponent);
+        return new CredentialPublicKey(algorithm, x, y, modulus, exponent, mlDsaPublicKey);
     }
 
     /// <summary>
@@ -164,6 +169,18 @@ internal static class AttestationParser
             {
                 using RSA rsa = RSA.Create(new RSAParameters { Modulus = key.Modulus, Exponent = key.Exponent });
                 return rsa.VerifyData(signed, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            }
+
+            case (int)CoseAlgorithm.MlDsa44:
+            case (int)CoseAlgorithm.MlDsa65:
+            {
+                MLDsaParameters parameters = key.Algorithm == (int)CoseAlgorithm.MlDsa44
+                    ? MLDsaParameters.ml_dsa_44
+                    : MLDsaParameters.ml_dsa_65;
+                MLDsaSigner verifier = new MLDsaSigner(parameters, deterministic: false);
+                verifier.Init(false, MLDsaPublicKeyParameters.FromEncoding(parameters, key.MlDsaPublicKey));
+                verifier.BlockUpdate(signed, 0, signed.Length);
+                return verifier.VerifySignature(signature);
             }
 
             case (int)CoseAlgorithm.EdDsa:

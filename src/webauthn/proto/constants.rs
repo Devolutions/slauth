@@ -18,6 +18,7 @@ pub const WEBAUTHN_FORMAT_TPM: &str = "tpm";
 pub const WEBAUTH_PUBLIC_KEY_TYPE_OKP: i64 = 1;
 pub const WEBAUTH_PUBLIC_KEY_TYPE_EC2: i64 = 2;
 pub const WEBAUTH_PUBLIC_KEY_TYPE_RSA: i64 = 3;
+pub const WEBAUTH_PUBLIC_KEY_TYPE_AKP: i64 = 7;
 
 pub const WEBAUTHN_REQUEST_TYPE_CREATE: &str = "webauthn.create";
 pub const WEBAUTHN_REQUEST_TYPE_GET: &str = "webauthn.get";
@@ -30,6 +31,9 @@ pub const ECDSA_CURVE_P256: i64 = 1;
 pub const ECDSA_CURVE_P384: i64 = 2;
 pub const ECDSA_CURVE_P521: i64 = 3;
 pub const ECDAA_CURVE_ED25519: i64 = 6;
+
+pub const ML_DSA_44_PUBLIC_KEY_LEN: usize = 1312;
+pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = 1952;
 
 pub const TPM_GENERATED_VALUE: u32 = 0xff544347; // https://www.w3.org/TR/webauthn-2/#sctn-tpm-attestation
 

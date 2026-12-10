@@ -262,7 +262,6 @@ mod native_bindings {
 
         let _ = Box::from_raw(res);
     }
-
 }
 
 #[cfg(feature = "android")]
@@ -517,7 +516,14 @@ pub mod android {
         user_handle: *const c_uchar,
         user_handle_length: usize,
         private_key: *const c_char,
+        client_data_hash: *const c_uchar,
+        client_data_hash_length: usize,
     ) -> *mut PublicKeyCredentialAndroid {
+        let client_data_hash: Option<Vec<u8>> = if client_data_hash.is_null() {
+            None
+        } else {
+            Some(std::slice::from_raw_parts(client_data_hash, client_data_hash_length).into())
+        };
         let credential_id: Vec<u8> = std::slice::from_raw_parts(credential_id, credential_id_length).into();
         let user_handle: Option<Vec<u8>> = if user_handle.is_null() {
             None
@@ -555,6 +561,7 @@ pub mod android {
             origin_str,
             user_handle,
             private_key,
+            client_data_hash,
         );
 
         match response {

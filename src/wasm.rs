@@ -131,6 +131,7 @@ impl PasskeyAuthenticator {
             origin,
             user_handle,
             private_key,
+            None,
         )
         .map_err(|e| format!("{e:?}"))?;
         serde_wasm_bindgen::to_value(&cred).map_err(|e| format!("{e:?}"))

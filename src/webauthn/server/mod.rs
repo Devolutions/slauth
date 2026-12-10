@@ -17,8 +17,8 @@ use crate::{
         proto::{
             constants::{
                 ECDAA_CURVE_ED25519, ECDSA_CURVE_P256, ECDSA_CURVE_P384, WEBAUTHN_REQUEST_TYPE_CREATE, WEBAUTHN_REQUEST_TYPE_GET,
-                WEBAUTHN_USER_PRESENT_FLAG, WEBAUTHN_USER_VERIFIED_FLAG, WEBAUTH_PUBLIC_KEY_TYPE_EC2, WEBAUTH_PUBLIC_KEY_TYPE_OKP,
-                WEBAUTH_PUBLIC_KEY_TYPE_RSA,
+                WEBAUTHN_USER_PRESENT_FLAG, WEBAUTHN_USER_VERIFIED_FLAG, WEBAUTH_PUBLIC_KEY_TYPE_AKP, WEBAUTH_PUBLIC_KEY_TYPE_EC2,
+                WEBAUTH_PUBLIC_KEY_TYPE_OKP, WEBAUTH_PUBLIC_KEY_TYPE_RSA,
             },
             raw_message::{
                 AttestationObject, AttestationStatement, AuthenticatorData, Coordinates, CoseAlgorithmIdentifier, CoseKeyInfo,
@@ -270,7 +270,7 @@ impl CredentialCreationVerifier {
 
         if !matches!(
             attested_credential_data.credential_public_key.key_type,
-            WEBAUTH_PUBLIC_KEY_TYPE_EC2 | WEBAUTH_PUBLIC_KEY_TYPE_RSA | WEBAUTH_PUBLIC_KEY_TYPE_OKP
+            WEBAUTH_PUBLIC_KEY_TYPE_EC2 | WEBAUTH_PUBLIC_KEY_TYPE_RSA | WEBAUTH_PUBLIC_KEY_TYPE_OKP | WEBAUTH_PUBLIC_KEY_TYPE_AKP
         ) {
             return Err(Error::CredentialError(CredentialError::KeyType));
         }
@@ -744,8 +744,22 @@ fn verify_assertion_signature(credential_pub: &CredentialPublicKey, msg: &[u8], 
             key.verify(msg, &sig).map_err(|_| invalid())
         }
 
+        (CoseAlgorithmIdentifier::MlDsa44, CoseKeyInfo::AKP(akp)) => {
+            verify_ml_dsa::<ml_dsa::MlDsa44>(&akp.public, msg, signature).ok_or_else(invalid)
+        }
+        (CoseAlgorithmIdentifier::MlDsa65, CoseKeyInfo::AKP(akp)) => {
+            verify_ml_dsa::<ml_dsa::MlDsa65>(&akp.public, msg, signature).ok_or_else(invalid)
+        }
+
         _ => Err(unsupported()),
     }
+}
+
+fn verify_ml_dsa<P: ml_dsa::MlDsaParams>(public_key: &[u8], msg: &[u8], signature: &[u8]) -> Option<()> {
+    let encoded = ml_dsa::EncodedVerifyingKey::<P>::try_from(public_key).ok()?;
+    let key = ml_dsa::VerifyingKey::<P>::decode(&encoded);
+    let sig = ml_dsa::Signature::<P>::try_from(signature).ok()?;
+    ml_dsa::signature::Verifier::verify(&key, msg, &sig).ok()
 }
 
 fn sec1_point(coords: &Coordinates) -> Result<Vec<u8>, Error> {

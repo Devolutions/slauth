@@ -33,6 +33,7 @@ webauthn = [
     "ed25519-dalek",
     "p256",
     "p384",
+    "ml-dsa",
     "indexmap",
 ]
 auth-base = [
@@ -73,6 +74,7 @@ ed25519-dalek = { version = "2.2.0", features = [
 ], optional = true }
 p256 = { version = "0.13.2", optional = true }
 p384 = { version = "0.13.1", optional = true }
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "pkcs8"], optional = true }
 indexmap = { version = "2.12.0", features = ["serde"], optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
