@@ -74,7 +74,11 @@ pub enum WebauthnCredentialRequestError {
     Ed25519SPKIError(ed25519_dalek::pkcs8::spki::Error),
     Ed25519PKCS8Error(ed25519_dalek::pkcs8::Error),
     MlDsaKeyError(String),
+    ClientDataHashInvalidLength(usize),
 }
+
+/// A clientDataHash is a SHA-256 digest.
+const CLIENT_DATA_HASH_LEN: usize = 32;
 
 impl From<serde_json::Error> for WebauthnCredentialRequestError {
     fn from(e: serde_json::Error) -> Self {
@@ -332,6 +336,37 @@ impl WebauthnAuthenticator {
         user_handle: Option<Vec<u8>>,
         private_key: String,
     ) -> Result<PublicKeyCredentialRaw, WebauthnCredentialRequestError> {
+        Self::generate_credential_request_response_with_client_data_hash(
+            credential_id,
+            attestation_flags,
+            credential_request_options,
+            origin,
+            user_handle,
+            private_key,
+            None,
+        )
+    }
+
+    /// Like [`Self::generate_credential_request_response`], but signs over `client_data_hash` when one is given
+    /// instead of the hash of the clientDataJSON slauth builds.
+    ///
+    /// A browser acting for a website (Chrome through Android's Credential Manager, for one) builds the
+    /// clientDataJSON itself and hands the authenticator only its SHA-256. That JSON is what the relying party
+    /// receives, so the signature has to cover its hash. In that case the returned `client_data_json` is NOT what
+    /// was signed: the caller has to replace it with its own.
+    pub fn generate_credential_request_response_with_client_data_hash(
+        credential_id: Vec<u8>,
+        attestation_flags: u8,
+        credential_request_options: PublicKeyCredentialRequestOptions,
+        origin: Option<String>,
+        user_handle: Option<Vec<u8>>,
+        private_key: String,
+        client_data_hash: Option<Vec<u8>>,
+    ) -> Result<PublicKeyCredentialRaw, WebauthnCredentialRequestError> {
+        if let Some(hash) = client_data_hash.as_ref().filter(|hash| hash.len() != CLIENT_DATA_HASH_LEN) {
+            return Err(WebauthnCredentialRequestError::ClientDataHashInvalidLength(hash.len()));
+        }
+
         if credential_request_options
             .user_verification
             .as_ref()
@@ -362,9 +397,10 @@ impl WebauthnAuthenticator {
             token_binding: None,
         };
         let client_data_bytes = serde_json::to_string(&collected_client_data)?.into_bytes();
-        let mut hasher = Sha256::new();
-        hasher.update(client_data_bytes.as_slice());
-        let hash = hasher.finalize_reset().to_vec();
+        let hash = match client_data_hash {
+            Some(hash) => hash,
+            None => Sha256::digest(client_data_bytes.as_slice()).to_vec(),
+        };
 
         let signature = Self::generate_signature(auth_data_bytes.as_slice(), hash.as_slice(), private_key)?;
 
@@ -785,8 +821,9 @@ fn test_credential_generation() {
                     user_verification: None,
                 };
 
+                let private_key = cred.private_key_response.clone();
                 let req_credential = WebauthnAuthenticator::generate_credential_request_response(
-                    cred_uuid,
+                    cred_uuid.clone(),
                     AttestationFlags::UserVerified as u8 + AttestationFlags::UserPresent as u8,
                     req_option.clone(),
                     Some("http://localhost".to_owned()),
@@ -815,13 +852,54 @@ fn test_credential_generation() {
 
                 let mut req_verifier = CredentialRequestVerifier::new(
                     req_credential.into(),
-                    public_key,
-                    req_option,
+                    public_key.clone(),
+                    req_option.clone(),
                     "http://localhost",
                     user_uuid.as_bytes().as_slice(),
                     0,
                 );
-                assert!(req_verifier.verify().is_ok(), "{alg:?} assertion did not verify")
+                assert!(req_verifier.verify().is_ok(), "{alg:?} assertion did not verify");
+
+                // A browser that builds its own clientDataJSON hands over only its hash; the signature must cover
+                // that, and the browser's JSON is what the relying party then checks.
+                let browser_client_data =
+                    br#"{"type":"webauthn.get","challenge":"test","origin":"http://localhost","crossOrigin":false,"other_keys_can_be_added_here":"x"}"#;
+                let mut browser_credential = WebauthnAuthenticator::generate_credential_request_response_with_client_data_hash(
+                    cred_uuid.clone(),
+                    AttestationFlags::UserVerified as u8 + AttestationFlags::UserPresent as u8,
+                    req_option.clone(),
+                    Some("http://localhost".to_owned()),
+                    Some(user_uuid.into_bytes().to_vec()),
+                    private_key.clone(),
+                    Some(Sha256::digest(browser_client_data).to_vec()),
+                )
+                .unwrap();
+                browser_credential.response.as_mut().unwrap().client_data_json = browser_client_data.to_vec();
+                let mut browser_verifier = CredentialRequestVerifier::new(
+                    browser_credential.into(),
+                    public_key.clone(),
+                    req_option.clone(),
+                    "http://localhost",
+                    user_uuid.as_bytes().as_slice(),
+                    0,
+                );
+                assert!(
+                    browser_verifier.verify().is_ok(),
+                    "{alg:?} assertion over a supplied clientDataHash did not verify"
+                );
+
+                assert!(matches!(
+                    WebauthnAuthenticator::generate_credential_request_response_with_client_data_hash(
+                        cred_uuid.clone(),
+                        AttestationFlags::UserVerified as u8 + AttestationFlags::UserPresent as u8,
+                        req_option,
+                        Some("http://localhost".to_owned()),
+                        None,
+                        private_key,
+                        Some(vec![0; 31]),
+                    ),
+                    Err(WebauthnCredentialRequestError::ClientDataHashInvalidLength(31))
+                ));
             }
             Err(e) => {
                 panic!("{e:?}")
