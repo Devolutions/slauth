@@ -71,9 +71,7 @@ public interface JNA extends Library {
 
     Pointer generate_credential_creation_response(String aaguid, byte[] credential_id, long credential_id_len, String request_json, String origin, byte attestation_flags);
 
-    Pointer generate_credential_request_response(byte[] credential_id, long credential_id_len, String request_json, String origin, byte attestation_flags, byte[] user_handle, long user_handle_length, String private_key);
-
-    Pointer generate_credential_request_response_with_client_data_hash(byte[] credential_id, long credential_id_len, String request_json, String origin, byte attestation_flags, byte[] user_handle, long user_handle_length, String private_key, byte[] client_data_hash, long client_data_hash_length);
+    Pointer generate_credential_request_response(byte[] credential_id, long credential_id_len, String request_json, String origin, byte attestation_flags, byte[] user_handle, long user_handle_length, String private_key, byte[] client_data_hash, long client_data_hash_length);
 
     void response_free(Pointer req);
 

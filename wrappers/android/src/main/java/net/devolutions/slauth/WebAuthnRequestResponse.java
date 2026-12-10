@@ -12,7 +12,7 @@ public class WebAuthnRequestResponse extends RustObject {
     }
 
     public WebAuthnRequestResponse(byte[] credentialId, String requestJson, String origin, byte attestationFlags, byte[] userHandle, String privateKey, byte[] clientDataHash) throws Exception {
-        this.raw = JNA.INSTANCE.generate_credential_request_response_with_client_data_hash(credentialId, credentialId.length, requestJson, origin, attestationFlags, userHandle, userHandle.length, privateKey, clientDataHash, clientDataHash == null ? 0 : clientDataHash.length);
+        this.raw = JNA.INSTANCE.generate_credential_request_response(credentialId, credentialId.length, requestJson, origin, attestationFlags, userHandle, userHandle.length, privateKey, clientDataHash, clientDataHash == null ? 0 : clientDataHash.length);
         if (this.raw == null) {
             throw new Exception();
         }

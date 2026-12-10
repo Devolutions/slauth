@@ -328,33 +328,13 @@ impl WebauthnAuthenticator {
         ))
     }
 
-    pub fn generate_credential_request_response(
-        credential_id: Vec<u8>,
-        attestation_flags: u8,
-        credential_request_options: PublicKeyCredentialRequestOptions,
-        origin: Option<String>,
-        user_handle: Option<Vec<u8>>,
-        private_key: String,
-    ) -> Result<PublicKeyCredentialRaw, WebauthnCredentialRequestError> {
-        Self::generate_credential_request_response_with_client_data_hash(
-            credential_id,
-            attestation_flags,
-            credential_request_options,
-            origin,
-            user_handle,
-            private_key,
-            None,
-        )
-    }
-
-    /// Like [`Self::generate_credential_request_response`], but signs over `client_data_hash` when one is given
-    /// instead of the hash of the clientDataJSON slauth builds.
+    /// Signs over `client_data_hash` when one is given instead of the hash of the clientDataJSON slauth builds.
     ///
     /// A browser acting for a website (Chrome through Android's Credential Manager, for one) builds the
     /// clientDataJSON itself and hands the authenticator only its SHA-256. That JSON is what the relying party
     /// receives, so the signature has to cover its hash. In that case the returned `client_data_json` is NOT what
     /// was signed: the caller has to replace it with its own.
-    pub fn generate_credential_request_response_with_client_data_hash(
+    pub fn generate_credential_request_response(
         credential_id: Vec<u8>,
         attestation_flags: u8,
         credential_request_options: PublicKeyCredentialRequestOptions,
@@ -829,6 +809,7 @@ fn test_credential_generation() {
                     Some("http://localhost".to_owned()),
                     Some(user_uuid.into_bytes().to_vec()),
                     cred.private_key_response,
+                    None,
                 )
                 .unwrap();
 
@@ -864,7 +845,7 @@ fn test_credential_generation() {
                 // that, and the browser's JSON is what the relying party then checks.
                 let browser_client_data =
                     br#"{"type":"webauthn.get","challenge":"test","origin":"http://localhost","crossOrigin":false,"other_keys_can_be_added_here":"x"}"#;
-                let mut browser_credential = WebauthnAuthenticator::generate_credential_request_response_with_client_data_hash(
+                let mut browser_credential = WebauthnAuthenticator::generate_credential_request_response(
                     cred_uuid.clone(),
                     AttestationFlags::UserVerified as u8 + AttestationFlags::UserPresent as u8,
                     req_option.clone(),
@@ -889,7 +870,7 @@ fn test_credential_generation() {
                 );
 
                 assert!(matches!(
-                    WebauthnAuthenticator::generate_credential_request_response_with_client_data_hash(
+                    WebauthnAuthenticator::generate_credential_request_response(
                         cred_uuid.clone(),
                         AttestationFlags::UserVerified as u8 + AttestationFlags::UserPresent as u8,
                         req_option,

@@ -506,36 +506,11 @@ pub mod android {
         }
     }
 
+    /// Signs over `client_data_hash` when it is not null: the SHA-256 of the clientDataJSON a browser built itself
+    /// (Credential Manager's `clientDataHash`). The returned JSON then carries slauth's own clientDataJSON, which the
+    /// browser replaces with the one it hashed.
     #[no_mangle]
     pub unsafe extern "C" fn generate_credential_request_response(
-        credential_id: *const c_uchar,
-        credential_id_length: usize,
-        request_json: *const c_char,
-        origin: *const c_char,
-        attestation_flags: u8,
-        user_handle: *const c_uchar,
-        user_handle_length: usize,
-        private_key: *const c_char,
-    ) -> *mut PublicKeyCredentialAndroid {
-        generate_credential_request_response_with_client_data_hash(
-            credential_id,
-            credential_id_length,
-            request_json,
-            origin,
-            attestation_flags,
-            user_handle,
-            user_handle_length,
-            private_key,
-            std::ptr::null(),
-            0,
-        )
-    }
-
-    /// Same as `generate_credential_request_response`, but signs over `client_data_hash` when it is not null: the
-    /// SHA-256 of the clientDataJSON a browser built itself (Credential Manager's `clientDataHash`). The returned
-    /// JSON then carries slauth's own clientDataJSON, which the browser replaces with the one it hashed.
-    #[no_mangle]
-    pub unsafe extern "C" fn generate_credential_request_response_with_client_data_hash(
         credential_id: *const c_uchar,
         credential_id_length: usize,
         request_json: *const c_char,
@@ -582,7 +557,7 @@ pub mod android {
             Some(strings::c_char_to_string(origin))
         };
         let options = options.expect("Checked above");
-        let response = WebauthnAuthenticator::generate_credential_request_response_with_client_data_hash(
+        let response = WebauthnAuthenticator::generate_credential_request_response(
             credential_id,
             u8::from_be(attestation_flags),
             options,
