@@ -18,7 +18,6 @@ pub const WEBAUTHN_FORMAT_TPM: &str = "tpm";
 pub const WEBAUTH_PUBLIC_KEY_TYPE_OKP: i64 = 1;
 pub const WEBAUTH_PUBLIC_KEY_TYPE_EC2: i64 = 2;
 pub const WEBAUTH_PUBLIC_KEY_TYPE_RSA: i64 = 3;
-/// Algorithm Key Pair, the COSE key type for ML-DSA (draft-ietf-cose-dilithium).
 pub const WEBAUTH_PUBLIC_KEY_TYPE_AKP: i64 = 7;
 
 pub const WEBAUTHN_REQUEST_TYPE_CREATE: &str = "webauthn.create";
@@ -33,7 +32,6 @@ pub const ECDSA_CURVE_P384: i64 = 2;
 pub const ECDSA_CURVE_P521: i64 = 3;
 pub const ECDAA_CURVE_ED25519: i64 = 6;
 
-/// FIPS 204 public key sizes.
 pub const ML_DSA_44_PUBLIC_KEY_LEN: usize = 1312;
 pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = 1952;
 

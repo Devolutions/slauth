@@ -58,15 +58,13 @@ public enum CoseAlgorithm
     /// <summary>EdDSA over Ed25519.</summary>
     EdDsa = -8,
 
-    /// <summary>
-    /// ECDSA over P-384 with SHA-384. slauth picks this over <see cref="Es256"/> or <see cref="EdDsa"/> whenever it is offered.
-    /// </summary>
+    /// <summary>ECDSA over P-384 with SHA-384.</summary>
     Es384 = -35,
 
-    /// <summary>ML-DSA-44 (FIPS 204), a post-quantum signature.</summary>
+    /// <summary>ML-DSA-44.</summary>
     MlDsa44 = -48,
 
-    /// <summary>ML-DSA-65 (FIPS 204), a post-quantum signature.</summary>
+    /// <summary>ML-DSA-65.</summary>
     MlDsa65 = -49,
 
     /// <summary>RSASSA-PKCS1-v1_5 with SHA-256.</summary>

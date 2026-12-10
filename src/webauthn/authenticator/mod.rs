@@ -77,7 +77,6 @@ pub enum WebauthnCredentialRequestError {
     ClientDataHashInvalidLength(usize),
 }
 
-/// A clientDataHash is a SHA-256 digest.
 const CLIENT_DATA_HASH_LEN: usize = 32;
 
 impl From<serde_json::Error> for WebauthnCredentialRequestError {
@@ -328,12 +327,6 @@ impl WebauthnAuthenticator {
         ))
     }
 
-    /// Signs over `client_data_hash` when one is given instead of the hash of the clientDataJSON slauth builds.
-    ///
-    /// A browser acting for a website (Chrome through Android's Credential Manager, for one) builds the
-    /// clientDataJSON itself and hands the authenticator only its SHA-256. That JSON is what the relying party
-    /// receives, so the signature has to cover its hash. In that case the returned `client_data_json` is NOT what
-    /// was signed: the caller has to replace it with its own.
     pub fn generate_credential_request_response(
         credential_id: Vec<u8>,
         attestation_flags: u8,
@@ -571,9 +564,6 @@ impl WebauthnAuthenticator {
         }
     }
 
-    /// Picks the algorithm for a new credential: the RP's first algorithm that we support, except that
-    /// ES384 replaces ES256 or Ed25519 when the RP also accepts it. Any other first choice, such as
-    /// ML-DSA, is kept so a post-quantum key is never traded for ES384.
     fn find_first_supported_algorithm(
         pub_key_cred_params: &[CoseAlgorithmIdentifier],
     ) -> Result<CoseAlgorithmIdentifier, WebauthnCredentialRequestError> {
@@ -603,7 +593,6 @@ impl WebauthnAuthenticator {
     }
 }
 
-/// The ML-DSA parameter sets slauth can create credentials with.
 trait MlDsaParamSet:
     ml_dsa::MlDsaParams + ml_dsa::pkcs8::spki::AssociatedAlgorithmIdentifier<Params = ml_dsa::pkcs8::der::AnyRef<'static>>
 {
@@ -612,7 +601,6 @@ trait MlDsaParamSet:
 impl MlDsaParamSet for ml_dsa::MlDsa44 {}
 impl MlDsaParamSet for ml_dsa::MlDsa65 {}
 
-/// Generates an ML-DSA credential. The private key is kept as its 32-byte FIPS 204 seed.
 fn generate_ml_dsa_key<P: MlDsaParamSet>(
     alg: CoseAlgorithmIdentifier,
 ) -> Result<(CoseKeyInfo, String, Vec<u8>), WebauthnCredentialRequestError> {
@@ -638,7 +626,6 @@ fn generate_ml_dsa_key<P: MlDsaParamSet>(
     ))
 }
 
-/// Reads an ML-DSA private key stored either as its 32-byte seed or as seed-only PKCS#8.
 fn ml_dsa_signing_key<P: MlDsaParamSet>(private_key: &[u8]) -> Result<ml_dsa::SigningKey<P>, WebauthnCredentialRequestError> {
     if let Ok(seed) = <[u8; 32]>::try_from(private_key) {
         return Ok(ml_dsa::SigningKey::<P>::from_seed(&seed.into()));
@@ -647,7 +634,6 @@ fn ml_dsa_signing_key<P: MlDsaParamSet>(private_key: &[u8]) -> Result<ml_dsa::Si
     ml_dsa::pkcs8::DecodePrivateKey::from_pkcs8_der(private_key).map_err(|e| WebauthnCredentialRequestError::MlDsaKeyError(e.to_string()))
 }
 
-/// Signs with pure ML-DSA and an empty context, as WebAuthn requires.
 fn ml_dsa_sign<P: MlDsaParamSet>(key: &ml_dsa::SigningKey<P>, msg: &[u8]) -> Vec<u8> {
     let signature: ml_dsa::Signature<P> = ml_dsa::signature::Signer::sign(key, msg);
     signature.encode().to_vec()
@@ -694,10 +680,8 @@ fn test_first_alg() {
 
     use CoseAlgorithmIdentifier::*;
     let cases: [(&[CoseAlgorithmIdentifier], CoseAlgorithmIdentifier); 6] = [
-        // ES384 replaces an ES256 or Ed25519 first choice, wherever the RP lists it.
         (&[ES256, Ed25519, RSA, ES384], ES384),
         (&[Ed25519, MlDsa65, ES384], ES384),
-        // Any other first choice stands, so ML-DSA is never downgraded to ES384.
         (&[MlDsa65, ES256, ES384], MlDsa65),
         (&[MlDsa44, ES384], MlDsa44),
         (&[RSA, ES384], RSA),
@@ -841,8 +825,6 @@ fn test_credential_generation() {
                 );
                 assert!(req_verifier.verify().is_ok(), "{alg:?} assertion did not verify");
 
-                // A browser that builds its own clientDataJSON hands over only its hash; the signature must cover
-                // that, and the browser's JSON is what the relying party then checks.
                 let browser_client_data =
                     br#"{"type":"webauthn.get","challenge":"test","origin":"http://localhost","crossOrigin":false,"other_keys_can_be_added_here":"x"}"#;
                 let mut browser_credential = WebauthnAuthenticator::generate_credential_request_response(

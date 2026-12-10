@@ -506,9 +506,6 @@ pub mod android {
         }
     }
 
-    /// Signs over `client_data_hash` when it is not null: the SHA-256 of the clientDataJSON a browser built itself
-    /// (Credential Manager's `clientDataHash`). The returned JSON then carries slauth's own clientDataJSON, which the
-    /// browser replaces with the one it hashed.
     #[no_mangle]
     pub unsafe extern "C" fn generate_credential_request_response(
         credential_id: *const c_uchar,

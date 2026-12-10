@@ -90,7 +90,6 @@ public class WebAuthnTests
     [Fact]
     public void Create_KeepsMlDsaOverEs384()
     {
-        // A post-quantum first choice must not be traded for ES384.
         using WebAuthnCreationResponse created = WebAuthnCreationResponse.Create(
             Aaguid, NewCredentialId(), RpId, CreationFlags, CoseAlgorithm.MlDsa65, CoseAlgorithm.Es256, CoseAlgorithm.Es384);
 

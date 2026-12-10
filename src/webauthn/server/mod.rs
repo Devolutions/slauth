@@ -755,7 +755,6 @@ fn verify_assertion_signature(credential_pub: &CredentialPublicKey, msg: &[u8], 
     }
 }
 
-/// Verifies a pure ML-DSA signature with an empty context, as WebAuthn uses it.
 fn verify_ml_dsa<P: ml_dsa::MlDsaParams>(public_key: &[u8], msg: &[u8], signature: &[u8]) -> Option<()> {
     let encoded = ml_dsa::EncodedVerifyingKey::<P>::try_from(public_key).ok()?;
     let key = ml_dsa::VerifyingKey::<P>::decode(&encoded);

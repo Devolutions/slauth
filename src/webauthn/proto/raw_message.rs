@@ -237,7 +237,6 @@ pub struct OKP {
     pub coords: Coordinates,
 }
 
-/// An ML-DSA public key in its FIPS 204 encoding (the AKP `pub` parameter).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AKP {
     pub public: Vec<u8>,
@@ -811,7 +810,6 @@ mod credential_public_key_parse_tests {
                     (-3, Value::Bool(false)),
                 ]),
             ),
-            // The AKP public key must be exactly the parameter set's FIPS 204 size.
             (
                 "ML-DSA-44 with an ML-DSA-65 key",
                 cose(&[(1, Value::Integer(7)), (3, Value::Integer(ML_DSA_44)), (-1, bytes(1952))]),
